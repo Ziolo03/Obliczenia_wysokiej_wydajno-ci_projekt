@@ -27,11 +27,11 @@ const unsigned NEIGHBOURS = 8;                 // Uzywane tylko dla "knn".
 // sa poza zakresem cudaProfilerStart/cudaProfilerStop.
 int run_profile(int argc, char* argv[])
 {
-    if (argc != 4 && argc != 5)
+    if (argc < 4 || argc > 6)
     {
         throw std::runtime_error(
             "Uzycie: program.exe profil <dijkstra-min|dijkstra-relax|bellman-ford|delta> "
-            "<cpu|cpu+gpu|gpu|gpu-tuned> [plik.tsp]");
+            "<cpu|cpu+gpu|gpu|gpu-tuned> [plik.tsp [rozmiar_bloku]]");
     }
 
     Algorithm algorithm;
@@ -60,11 +60,24 @@ int run_profile(int argc, char* argv[])
     else
         throw std::runtime_error("Nieznany wariant: " + selected_mode);
 
-    Graph graph = load_graph(argc == 5 ? argv[4] : "gr666.tsp", GRAPH_TOPOLOGY, NEIGHBOURS);
+    Graph graph = load_graph(argc >= 5 ? argv[4] : "gr666.tsp", GRAPH_TOPOLOGY, NEIGHBOURS);
     if (SOURCE_VERTEX >= graph.n)
         throw std::runtime_error("Wierzcholek zrodlowy jest poza grafem.");
 
     Options options;
+    if (argc == 6)
+    {
+        if (mode != Mode::Gpu && mode != Mode::Hybrid)
+            throw std::runtime_error("Reczny rozmiar bloku wymaga trybu gpu lub cpu+gpu.");
+
+        const std::string argument = argv[5];
+        int block = 32;
+        while (block <= 1024 && argument != std::to_string(block))
+            block *= 2;
+        if (block > 1024)
+            throw std::runtime_error("Dozwolone rozmiary bloku: 32, 64, 128, 256, 512, 1024.");
+        options.launch.block = block;
+    }
     options.delta = DELTA;
     options.cpu_share = CPU_SHARE;
     options.cpu_threads = CPU_THREADS;
