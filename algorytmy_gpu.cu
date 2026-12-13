@@ -196,8 +196,34 @@ __global__ void find_min(const Dist* d, const unsigned char* used, const int* pe
 __global__ void find_min_serial(const Dist* distances, unsigned char* visited,
                                 Vertex vertex_count, Key* output)
 {
-    Key nearest{INF, 0xffffffffU};
-    for (Vertex vertex = 0; vertex < vertex_count; ++vertex)
+    Key minimum0{INF, 0xffffffffU};
+    Key minimum1{INF, 0xffffffffU};
+    Key minimum2{INF, 0xffffffffU};
+    Key minimum3{INF, 0xffffffffU};
+    const Vertex grouped_count = vertex_count - vertex_count % 4;
+    Vertex vertex = 0;
+    for (; vertex < grouped_count; vertex += 4)
+    {
+        // Niezalezne odczyty i akumulatory pozwalaja przeplatac instrukcje jednego watku.
+        const Dist distance0 = distances[vertex];
+        const Dist distance1 = distances[vertex + 1];
+        const Dist distance2 = distances[vertex + 2];
+        const Dist distance3 = distances[vertex + 3];
+        const unsigned char visited0 = visited[vertex];
+        const unsigned char visited1 = visited[vertex + 1];
+        const unsigned char visited2 = visited[vertex + 2];
+        const unsigned char visited3 = visited[vertex + 3];
+        if (!visited0)
+            minimum0 = better(minimum0, Key{distance0, vertex});
+        if (!visited1)
+            minimum1 = better(minimum1, Key{distance1, vertex + 1});
+        if (!visited2)
+            minimum2 = better(minimum2, Key{distance2, vertex + 2});
+        if (!visited3)
+            minimum3 = better(minimum3, Key{distance3, vertex + 3});
+    }
+    Key nearest = better(better(minimum0, minimum1), better(minimum2, minimum3));
+    for (; vertex < vertex_count; ++vertex)
     {
         if (!visited[vertex])
         {
