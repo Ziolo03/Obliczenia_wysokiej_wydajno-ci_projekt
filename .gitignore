@@ -1,0 +1,20 @@
+# Pliki powstajace podczas kompilacji
+*.exe
+*.obj
+*.exp
+*.lib
+*.pdb
+*.ilk
+*.idb
+
+# Lokalne pomiary i logi
+wyniki*.csv
+pomiary*.csv
+strojenie*.csv
+testy.txt
+uruchomienie*.txt
+*.log
+
+# Ustawienia edytora
+.vs/
+.vscode/
