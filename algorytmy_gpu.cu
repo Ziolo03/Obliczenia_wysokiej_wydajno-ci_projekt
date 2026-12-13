@@ -167,10 +167,9 @@ __global__ void find_min(const Dist* d, const unsigned char* used, const int* pe
     }
 }
 
-// Drugi etap redukcji: jeden blok laczy minima wszystkich blokow.
 // WERSJA 2 Dijkstry: minimum na GPU liczy dokladnie JEDEN watek.
 // Rownolegla bedzie dopiero relaksacja krawedzi.
-__global__ void find_min_serial(const Dist* distances, const unsigned char* visited,
+__global__ void find_min_serial(const Dist* distances, unsigned char* visited,
                                 Vertex vertex_count, Key* output)
 {
     Key nearest{INF, 0xffffffffU};
@@ -182,9 +181,16 @@ __global__ void find_min_serial(const Dist* distances, const unsigned char* visi
         }
     }
     *output = nearest;
+    // Oznaczamy wynik tutaj, bez uruchamiania osobnego kernela mark_used.
+    if (nearest.value < INF)
+    {
+        visited[nearest.vertex] = 1;
+    }
 }
 
-__global__ void finish_min(const Key* partial, int count, Key* output)
+// Drugi etap redukcji: jeden blok laczy minima wszystkich blokow.
+// visited == nullptr dla Delta-stepping, ktory nie uzywa zbioru odwiedzonych.
+__global__ void finish_min(const Key* partial, int count, Key* output, unsigned char* visited)
 {
     __shared__ Key shared[1024];
     Key best{INF, 0xffffffffU};
@@ -205,14 +211,10 @@ __global__ void finish_min(const Key* partial, int count, Key* output)
     if (threadIdx.x == 0)
     {
         *output = shared[0];
-    }
-}
-
-__global__ void mark_used(unsigned char* used, const Key* chosen)
-{
-    if (threadIdx.x == 0 && blockIdx.x == 0 && chosen->value < INF)
-    {
-        used[chosen->vertex] = 1;
+        if (visited != nullptr && shared[0].value < INF)
+        {
+            visited[shared[0].vertex] = 1;
+        }
     }
 }
 
@@ -448,7 +450,8 @@ Result run_cuda(const Graph& graph, Vertex source, Algorithm algorithm, Mode mod
                                                          graph.n, options.delta, kind,
                                                          block_minima.p);
             LAUNCHED();
-            finish_min<<<1, threads_per_block>>>(block_minima.p, grid_blocks, selected_minimum.p);
+            finish_min<<<1, threads_per_block>>>(block_minima.p, grid_blocks, selected_minimum.p,
+                                                kind == 0 ? device_visited.p : nullptr);
             LAUNCHED();
             Key key{};
             selected_minimum.download(&key);
@@ -500,8 +503,6 @@ Result run_cuda(const Graph& graph, Vertex source, Algorithm algorithm, Mode mod
                     {
                         break;
                     }
-                    mark_used<<<1, 1>>>(device_visited.p, selected_minimum.p);
-                    LAUNCHED();
                 }
                 ++result.rounds;
                 if (hybrid_min)
