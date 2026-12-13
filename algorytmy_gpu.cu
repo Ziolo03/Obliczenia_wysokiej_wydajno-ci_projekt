@@ -1,5 +1,6 @@
 #include "wspolne.h"
 #include <cuda_runtime.h>
+#include <cuda_profiler_api.h>
 #include <cmath>
 #include <sstream>
 #include <stdexcept>
@@ -733,5 +734,16 @@ Result run_cuda(const Graph& graph, Vertex source, Algorithm algorithm, Mode mod
     } // buffer allocation, transfer and teardown are included in total_ms
     result.total_ms = elapsed(start, Clock::now());
     return result;
+}
+void cuda_profile(bool start)
+{
+    if (start)
+    {
+        CUDA(cudaProfilerStart());
+    }
+    else
+    {
+        CUDA(cudaProfilerStop());
+    }
 }
 } // namespace sssp

@@ -111,6 +111,7 @@ Result bellman_ford_cpu(const Graph&, Vertex, const Options&);
 Result delta_stepping_cpu(const Graph&, Vertex, const Options&);
 Result run_cuda(const Graph&, Vertex, Algorithm, Mode, const Options&);
 bool cuda_available(std::string& reason);
+void cuda_profile(bool start);
 std::string cuda_identity();
 int cuda_effective_grid(Vertex n, const Launch&);
 void verify(const std::vector<Dist>& expected, const std::vector<Dist>& actual,

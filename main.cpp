@@ -23,10 +23,99 @@ const double CPU_SHARE = 0.20;                 // Czesc pracy CPU w hybrydzie Be
 const std::string GRAPH_TOPOLOGY = "complete"; // "complete" albo "knn".
 const unsigned NEIGHBOURS = 8;                 // Uzywane tylko dla "knn".
 
+// Jedno wykonanie do Nsight. Rozgrzewka, strojenie i kontrola poprawnosci
+// sa poza zakresem cudaProfilerStart/cudaProfilerStop.
+int run_profile(int argc, char* argv[])
+{
+    if (argc != 4 && argc != 5)
+    {
+        throw std::runtime_error(
+            "Uzycie: program.exe profil <dijkstra-min|dijkstra-relax|bellman-ford|delta> "
+            "<cpu|cpu+gpu|gpu|gpu-tuned> [plik.tsp]");
+    }
+
+    Algorithm algorithm;
+    const std::string selected_algorithm = argv[2];
+    if (selected_algorithm == "dijkstra-min")
+        algorithm = Algorithm::DijkstraMin;
+    else if (selected_algorithm == "dijkstra-relax")
+        algorithm = Algorithm::DijkstraRelax;
+    else if (selected_algorithm == "bellman-ford")
+        algorithm = Algorithm::BellmanFord;
+    else if (selected_algorithm == "delta")
+        algorithm = Algorithm::Delta;
+    else
+        throw std::runtime_error("Nieznany algorytm: " + selected_algorithm);
+
+    Mode mode;
+    const std::string selected_mode = argv[3];
+    if (selected_mode == "cpu")
+        mode = Mode::Cpu;
+    else if (selected_mode == "cpu+gpu")
+        mode = Mode::Hybrid;
+    else if (selected_mode == "gpu")
+        mode = Mode::Gpu;
+    else if (selected_mode == "gpu-tuned")
+        mode = Mode::Tuned;
+    else
+        throw std::runtime_error("Nieznany wariant: " + selected_mode);
+
+    Graph graph = load_graph(argc == 5 ? argv[4] : "gr666.tsp", GRAPH_TOPOLOGY, NEIGHBOURS);
+    if (SOURCE_VERTEX >= graph.n)
+        throw std::runtime_error("Wierzcholek zrodlowy jest poza grafem.");
+
+    Options options;
+    options.delta = DELTA;
+    options.cpu_share = CPU_SHARE;
+    options.cpu_threads = CPU_THREADS;
+    std::string reason;
+    const bool gpu_available = cuda_available(reason);
+    if (mode != Mode::Cpu && !gpu_available)
+        throw std::runtime_error("GPU niedostepne: " + reason);
+
+    Result reference = run_cpu(graph, SOURCE_VERTEX, algorithm, options, true);
+    if (mode == Mode::Tuned)
+    {
+        std::ofstream tuning_csv("strojenie-profil.csv");
+        if (!tuning_csv)
+            throw std::runtime_error("Nie mozna zapisac strojenie-profil.csv.");
+        tuning_csv << "algorytm,wierzcholki,block,grid_mult,mediana_solve_ms\n";
+        options.launch = tune_configuration(algorithm, options, tuning_csv);
+    }
+
+    auto run = [&]() {
+        return mode == Mode::Cpu ? run_cpu(graph, SOURCE_VERTEX, algorithm, options)
+                                 : run_cuda(graph, SOURCE_VERTEX, algorithm, mode, options);
+    };
+    Result warmup = run();
+    verify(reference.distances, warmup.distances, "Rozgrzewka");
+    std::cout << "Profil: " << algorithm_name(algorithm) << " / " << mode_name(mode)
+              << ", n=" << graph.n << ", m=" << graph.m()
+              << ", block=" << options.launch.block << ", grid_mult=" << options.launch.grid_mult
+              << '\n' << std::flush;
+
+    if (gpu_available)
+        cuda_profile(true);
+    Result result = run();
+    if (gpu_available)
+        cuda_profile(false);
+
+    verify(reference.distances, result.distances, "Profil");
+    std::cout << "Wynik poprawny. Total: " << result.total_ms
+              << " ms, solve: " << result.solve_ms << " ms.\n"
+              << "Czasy podczas profilowania moga zawierac narzut Nsight.\n";
+    return 0;
+}
+
 int run_program(int argc, char* argv[])
 {
     try
     {
+        if (argc >= 2 && std::string(argv[1]) == "profil")
+        {
+            return run_profile(argc, argv);
+        }
+
         // Testy sa opcjonalne: program.exe test.
         if (argc == 2 && std::string(argv[1]) == "test")
         {
@@ -181,6 +270,10 @@ void wait_before_closing_console()
 int main(int argc, char* argv[])
 {
     int exit_code = run_program(argc, argv);
-    wait_before_closing_console();
+    // Profiler zarzadza procesem; nie czekamy w nim na nacisniecie Enter.
+    if (!(argc >= 2 && std::string(argv[1]) == "profil"))
+    {
+        wait_before_closing_console();
+    }
     return exit_code;
 }
