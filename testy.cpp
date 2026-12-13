@@ -47,9 +47,11 @@ std::vector<Dist> independent_floyd(const Graph& g, Vertex source)
 
 void self_test(bool require_cuda)
 {
-    if (require_cuda)
+    std::string reason;
+    bool gpu = cuda_available(reason);
+    if (require_cuda && !gpu)
     {
-        throw std::runtime_error("Ta iteracja zawiera tylko implementacje CPU.");
+        throw std::runtime_error("CUDA tests required: " + reason);
     }
     std::vector<Graph> cases;
     cases.push_back(make_graph(1, {}, "singleton"));
@@ -115,9 +117,74 @@ void self_test(bool require_cuda)
                 verify(expected, run_cpu(g, source, Algorithm::Delta, opt).distances, g.name);
                 ++checks;
             }
+            if (gpu)
+            {
+                opt.delta = 4;
+                for (Algorithm algorithm : {Algorithm::DijkstraMin, Algorithm::DijkstraRelax})
+                {
+                    for (Mode mode : {Mode::Hybrid, Mode::Gpu, Mode::Tuned})
+                    {
+                        opt.launch = mode == Mode::Tuned ? Launch{128, 2} : Launch{256, 0};
+                        verify(expected, run_cuda(g, source, algorithm, mode, opt).distances,
+                               g.name + "/" + algorithm_name(algorithm) + "/" + mode_name(mode));
+                        ++checks;
+                    }
+                }
+                for (Mode mode : {Mode::Hybrid, Mode::Gpu, Mode::Tuned})
+                {
+                    opt.launch = mode == Mode::Tuned ? Launch{128, 2} : Launch{256, 0};
+                    verify(expected,
+                           run_cuda(g, source, Algorithm::BellmanFord, mode, opt).distances,
+                           g.name);
+                    ++checks;
+                    for (Dist delta : {1ULL, 4ULL, 7ULL, 64ULL, 10000000000ULL})
+                    {
+                        opt.delta = delta;
+                        verify(expected, run_cuda(g, source, Algorithm::Delta, mode, opt).distances,
+                               g.name);
+                        ++checks;
+                    }
+                }
+            }
         }
     }
-
+    // Check genuine cross-block reductions, grid-stride traversal and all launch candidates.
+    if (gpu)
+    {
+        auto g = random_graph(1100, 12, 77);
+        Options opt;
+        auto reference = run_cpu(g, 0, Algorithm::DijkstraMin, opt, true).distances;
+        for (Launch cfg : std::vector<Launch>{{128, 2}, {256, 0}, {512, 4}})
+        {
+            opt.launch = cfg;
+            for (auto alg : {Algorithm::DijkstraMin, Algorithm::DijkstraRelax,
+                             Algorithm::BellmanFord, Algorithm::Delta})
+            {
+                verify(reference, run_cuda(g, 0, alg, Mode::Tuned, opt).distances, "multi-block");
+                ++checks;
+            }
+        }
+        auto strided = random_graph(15000, 12, 17321);
+        auto strided_reference = run_cpu(strided, 0, Algorithm::DijkstraMin, opt, true).distances;
+        opt.launch = {128, 1};
+        for (auto alg : {Algorithm::DijkstraMin, Algorithm::BellmanFord, Algorithm::Delta})
+        {
+            verify(strided_reference, run_cuda(strided, 0, alg, Mode::Tuned, opt).distances,
+                   "capped grid-stride traversal");
+            ++checks;
+        }
+        auto tiny = make_graph(4, {{0, 1, 4}, {1, 2, 4}, {2, 3, 4}}, "stats");
+        opt.delta = 4;
+        opt.stats = true;
+        for (auto alg : {Algorithm::DijkstraMin, Algorithm::DijkstraRelax, Algorithm::BellmanFord,
+                         Algorithm::Delta})
+        {
+            auto cpu = run_cpu(tiny, 0, alg, opt);
+            auto device = run_cuda(tiny, 0, alg, Mode::Gpu, opt);
+            require(cpu.relaxations == device.relaxations, "diagnostic relaxation count");
+            ++checks;
+        }
+    }
     require(tsplib_distance({0, 0}, {3, 4}, "EUC_2D") == 5, "EUC_2D");
     require(tsplib_distance({0, 0}, {1, 1}, "CEIL_2D") == 2, "CEIL_2D");
     require(tsplib_distance({0, 0}, {3, 4}, "ATT") == 2, "ATT");
@@ -177,5 +244,13 @@ void self_test(bool require_cuda)
     std::cout << "PASS: " << checks
               << " distance-vector comparisons against independent Floyd-Warshall/heap, plus "
                  "metric/parser/validation tests.\n";
+    if (!gpu)
+    {
+        std::cout << "SKIP CUDA tests: " << reason << '\n';
+    }
+    else
+    {
+        std::cout << "CUDA tests executed on " << cuda_identity() << '\n';
+    }
 }
 } // namespace sssp

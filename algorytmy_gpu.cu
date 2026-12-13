@@ -1,0 +1,737 @@
+#include "wspolne.h"
+#include <cuda_runtime.h>
+#include <cmath>
+#include <sstream>
+#include <stdexcept>
+#include <utility>
+
+namespace sssp
+{
+namespace
+{
+void checked(cudaError_t code, const char* expression, int line)
+{
+    if (code != cudaSuccess)
+    {
+        throw std::runtime_error(std::string("CUDA line ") + std::to_string(line) + " (" +
+                                 expression + "): " + cudaGetErrorString(code));
+    }
+}
+
+#define CUDA(call) checked((call), #call, __LINE__)
+#define LAUNCHED() CUDA(cudaGetLastError())
+
+// Bufor w pamieci GPU. Konstruktor alokuje pamiec, destruktor ja zwalnia.
+// upload/download jawnie oznaczaja przesylanie danych CPU <-> GPU.
+template <class T> struct Buffer
+{
+    T* p = nullptr;
+    size_t n;
+
+    explicit Buffer(size_t size) : n(size)
+    {
+        CUDA(cudaMalloc(reinterpret_cast<void**>(&p), std::max<size_t>(1, n) * sizeof(T)));
+    }
+
+    ~Buffer()
+    {
+        if (p)
+        {
+            cudaFree(p);
+        }
+    }
+
+    Buffer(const Buffer&) = delete;
+    Buffer& operator=(const Buffer&) = delete;
+
+    void upload(const T* src)
+    {
+        if (n)
+        {
+            CUDA(cudaMemcpy(p, src, n * sizeof(T), cudaMemcpyHostToDevice));
+        }
+    }
+
+    void download(T* dst) const
+    {
+        if (n)
+        {
+            CUDA(cudaMemcpy(dst, p, n * sizeof(T), cudaMemcpyDeviceToHost));
+        }
+    }
+
+    void zero()
+    {
+        if (n)
+        {
+            CUDA(cudaMemset(p, 0, n * sizeof(T)));
+        }
+    }
+};
+
+struct Event
+{
+    cudaEvent_t e{};
+
+    Event()
+    {
+        CUDA(cudaEventCreate(&e));
+    }
+
+    ~Event()
+    {
+        cudaEventDestroy(e);
+    }
+};
+
+// Te same listy sasiedztwa CSR skopiowane do pamieci karty.
+struct DeviceGraph
+{
+    Buffer<Offset> row, inrow;
+    Buffer<Vertex> col, incol;
+    Buffer<Weight> w, inw;
+
+    explicit DeviceGraph(const Graph& g)
+        : row(g.row.size()), inrow(g.inrow.size()), col(g.col.size()), incol(g.incol.size()),
+          w(g.weight.size()), inw(g.inweight.size())
+    {
+        row.upload(g.row.data());
+        inrow.upload(g.inrow.data());
+        col.upload(g.col.data());
+        incol.upload(g.incol.data());
+        w.upload(g.weight.data());
+        inw.upload(g.inweight.data());
+    }
+};
+
+struct Key
+{
+    Dist value;
+    Vertex vertex;
+};
+
+__host__ __device__ Key better(Key a, Key b)
+{
+    return b.value < a.value || (b.value == a.value && b.vertex < a.vertex) ? b : a;
+}
+
+__device__ Dist plus(Dist a, Weight w)
+{
+    return a >= INF || a > INF - w ? INF : a + w;
+}
+
+// Kernel: kazdy watek inicjalizuje przypisane mu wierzcholki.
+__global__ void initialize(Dist* d, unsigned char* used, int* pending, int* members, Vertex n,
+                           Vertex source)
+{
+    for (Offset v = static_cast<Offset>(blockIdx.x) * blockDim.x + threadIdx.x; v < n;
+         v += static_cast<Offset>(gridDim.x) * blockDim.x)
+    {
+        d[v] = v == source ? 0 : INF;
+        used[v] = 0;
+        pending[v] = v == source;
+        members[v] = 0;
+    }
+}
+
+// Pierwszy etap redukcji: kazdy blok znajduje swoje lokalne minimum.
+// kind=0: minimum odleglosci Dijkstry; kind=1: najmniejszy kubelek Delta-stepping.
+__global__ void find_min(const Dist* d, const unsigned char* used, const int* pending, Vertex n,
+                         Dist delta, int kind, Key* partial)
+{
+    __shared__ Key shared[1024];
+    Key best{INF, 0xffffffffU};
+    for (Offset v = static_cast<Offset>(blockIdx.x) * blockDim.x + threadIdx.x; v < n;
+         v += static_cast<Offset>(gridDim.x) * blockDim.x)
+    {
+        if ((kind == 0 && !used[v]) || (kind == 1 && pending[v]))
+        {
+            Key candidate{kind == 0 ? d[v] : d[v] / delta, static_cast<Vertex>(v)};
+            best = better(best, candidate);
+        }
+    }
+    shared[threadIdx.x] = best;
+    __syncthreads();
+    for (unsigned stride = blockDim.x / 2; stride; stride /= 2)
+    {
+        if (threadIdx.x < stride)
+        {
+            shared[threadIdx.x] = better(shared[threadIdx.x], shared[threadIdx.x + stride]);
+        }
+        __syncthreads();
+    }
+    if (threadIdx.x == 0)
+    {
+        partial[blockIdx.x] = shared[0];
+    }
+}
+
+// Drugi etap redukcji: jeden blok laczy minima wszystkich blokow.
+// WERSJA 2 Dijkstry: minimum na GPU liczy dokladnie JEDEN watek.
+// Rownolegla bedzie dopiero relaksacja krawedzi.
+__global__ void find_min_serial(const Dist* distances, const unsigned char* visited,
+                                Vertex vertex_count, Key* output)
+{
+    Key nearest{INF, 0xffffffffU};
+    for (Vertex vertex = 0; vertex < vertex_count; ++vertex)
+    {
+        if (!visited[vertex])
+        {
+            nearest = better(nearest, Key{distances[vertex], vertex});
+        }
+    }
+    *output = nearest;
+}
+
+__global__ void finish_min(const Key* partial, int count, Key* output)
+{
+    __shared__ Key shared[1024];
+    Key best{INF, 0xffffffffU};
+    for (int i = threadIdx.x; i < count; i += blockDim.x)
+    {
+        best = better(best, partial[i]);
+    }
+    shared[threadIdx.x] = best;
+    __syncthreads();
+    for (unsigned stride = blockDim.x / 2; stride; stride /= 2)
+    {
+        if (threadIdx.x < stride)
+        {
+            shared[threadIdx.x] = better(shared[threadIdx.x], shared[threadIdx.x + stride]);
+        }
+        __syncthreads();
+    }
+    if (threadIdx.x == 0)
+    {
+        *output = shared[0];
+    }
+}
+
+__global__ void mark_used(unsigned char* used, const Key* chosen)
+{
+    if (threadIdx.x == 0 && blockIdx.x == 0 && chosen->value < INF)
+    {
+        used[chosen->vertex] = 1;
+    }
+}
+
+// Dijkstra: watki dziela krawedzie JEDNEGO wybranego wierzcholka.
+// atomicMin zabezpiecza tez przypadek krawedzi rownoleglych.
+__global__ void dijkstra_relax(const Offset* row, const Vertex* col, const Weight* w, Dist* d,
+                               const Key* chosen, Dist* count, bool stats)
+{
+    Key key = *chosen;
+    if (key.value >= INF)
+    {
+        return;
+    }
+    Vertex u = key.vertex;
+    for (Offset e = row[u] + static_cast<Offset>(blockIdx.x) * blockDim.x + threadIdx.x;
+         e < row[u + 1]; e += static_cast<Offset>(gridDim.x) * blockDim.x)
+    {
+        if (stats)
+        {
+            atomicAdd(count, 1ULL);
+        }
+        atomicMin(d + col[e], plus(key.value, w[e]));
+    }
+}
+
+// Bellman-Ford: jeden watek oblicza next[v] z krawedzi wchodzacych do v.
+// Wszystkie odczyty sa z prev. Nie ma wspolbieznych zapisow do next[v].
+__global__ void bellman_pull(const Offset* row, const Vertex* col, const Weight* w,
+                             const Dist* prev, Dist* next, Vertex begin, Vertex n, int* changed,
+                             Dist* count, bool stats)
+{
+    for (Offset v = begin + static_cast<Offset>(blockIdx.x) * blockDim.x + threadIdx.x; v < n;
+         v += static_cast<Offset>(gridDim.x) * blockDim.x)
+    {
+        Dist best = prev[v];
+        for (Offset e = row[v]; e < row[v + 1]; ++e)
+        {
+            if (stats)
+            {
+                atomicAdd(count, 1ULL);
+            }
+            Dist x = plus(prev[col[e]], w[e]);
+            if (x < best)
+            {
+                best = x;
+            }
+        }
+        next[v] = best;
+        if (best < prev[v])
+        {
+            atomicExch(changed, 1);
+        }
+    }
+}
+
+// Delta-stepping: GPU wybiera aktywne wierzcholki aktualnego kubelka.
+__global__ void select_bucket(const Dist* d, int* pending, int* active, int* members, Vertex n,
+                              const Key* bucket, Dist delta, int* any)
+{
+    Dist index = bucket->value;
+    for (Offset v = static_cast<Offset>(blockIdx.x) * blockDim.x + threadIdx.x; v < n;
+         v += static_cast<Offset>(gridDim.x) * blockDim.x)
+    {
+        int take = pending[v] && d[v] / delta == index;
+        active[v] = take;
+        if (take)
+        {
+            pending[v] = 0;
+            members[v] = 1;
+            atomicExch(any, 1);
+        }
+    }
+}
+
+// Delta-stepping: selected wskazuje aktywny zbior, light wybiera rodzaj krawedzi.
+// Czytamy prev, a konkurujace poprawy next sa chronione atomicMin.
+__global__ void delta_relax(const Offset* row, const Vertex* col, const Weight* w, const Dist* prev,
+                            Dist* next, const int* selected, Vertex n, Dist delta, bool light,
+                            Dist* count, bool stats)
+{
+    for (Offset u = static_cast<Offset>(blockIdx.x) * blockDim.x + threadIdx.x; u < n;
+         u += static_cast<Offset>(gridDim.x) * blockDim.x)
+    {
+        if (selected[u])
+        {
+            Dist du = prev[u];
+            for (Offset e = row[u]; e < row[u + 1]; ++e)
+            {
+                if ((static_cast<Dist>(w[e]) <= delta) == light)
+                {
+                    if (stats)
+                    {
+                        atomicAdd(count, 1ULL);
+                    }
+                    atomicMin(next + col[e], plus(du, w[e]));
+                }
+            }
+        }
+    }
+}
+
+// Dopiero po zakonczeniu calego kernela relaksacji zapisujemy nowe odleglosci.
+__global__ void apply_changes(Dist* d, const Dist* next, int* pending, Vertex n)
+{
+    for (Offset v = static_cast<Offset>(blockIdx.x) * blockDim.x + threadIdx.x; v < n;
+         v += static_cast<Offset>(gridDim.x) * blockDim.x)
+    {
+        if (next[v] < d[v])
+        {
+            pending[v] = 1;
+        }
+        d[v] = next[v];
+    }
+}
+
+int grid_size(Vertex n, const Launch& launch, const cudaDeviceProp& prop)
+{
+    unsigned long long required =
+        (static_cast<unsigned long long>(n) + launch.block - 1) / launch.block;
+    unsigned long long cap = launch.grid_mult ? static_cast<unsigned long long>(launch.grid_mult) *
+                                                    prop.multiProcessorCount
+                                              : 4096;
+    return static_cast<int>(std::max(1ULL, std::min(required, cap)));
+}
+
+Vertex split_vertices(const Graph& g, double share)
+{
+    if (g.n < 2)
+    {
+        return 0; // Degenerate singleton has no relaxation rounds.
+    }
+    auto target = static_cast<Offset>(std::ceil(static_cast<double>(g.m()) * share));
+    auto it = std::lower_bound(g.inrow.begin(), g.inrow.end(), target);
+    Vertex split = static_cast<Vertex>(std::min<size_t>(it - g.inrow.begin(), g.n - 1));
+    return std::max<Vertex>(1, split);
+}
+} // namespace
+
+bool cuda_available(std::string& reason)
+{
+    int count = 0;
+    auto code = cudaGetDeviceCount(&count);
+    if (code != cudaSuccess)
+    {
+        reason = cudaGetErrorString(code);
+        cudaGetLastError();
+        return false;
+    }
+    if (!count)
+    {
+        reason = "No CUDA device found.";
+        return false;
+    }
+    reason.clear();
+    return true;
+}
+
+std::string cuda_identity()
+{
+    cudaDeviceProp p{};
+    CUDA(cudaGetDeviceProperties(&p, 0));
+    int driver = 0, runtime = 0;
+    CUDA(cudaDriverGetVersion(&driver));
+    CUDA(cudaRuntimeGetVersion(&runtime));
+    std::ostringstream s;
+    s << p.name << ";cc=" << p.major << '.' << p.minor << ";SM=" << p.multiProcessorCount
+      << ";VRAM=" << p.totalGlobalMem << ";driver=" << driver << ";runtime=" << runtime;
+    return s.str();
+}
+
+int cuda_effective_grid(Vertex n, const Launch& launch)
+{
+    cudaDeviceProp p{};
+    CUDA(cudaGetDeviceProperties(&p, 0));
+    return grid_size(n, launch, p);
+}
+
+Result run_cuda(const Graph& graph, Vertex source, Algorithm algorithm, Mode mode,
+                const Options& options)
+{
+    if (source >= graph.n || !options.delta || options.delta >= INF)
+    {
+        throw std::runtime_error("Invalid source or delta.");
+    }
+    if (options.launch.block < 32 || options.launch.block > 1024 ||
+        (options.launch.block & (options.launch.block - 1)) || options.launch.grid_mult < 0 ||
+        options.launch.grid_mult > 64)
+    {
+        throw std::runtime_error("Invalid CUDA launch configuration.");
+    }
+    if (!(options.cpu_share > 0 && options.cpu_share < 1))
+    {
+        throw std::runtime_error("CPU share must be strictly between zero and one.");
+    }
+    bool hybrid = mode == Mode::Hybrid;
+    bool parallel_minimum = algorithm == Algorithm::DijkstraMin;
+    bool hybrid_min = hybrid && parallel_minimum;
+    bool hybrid_relax = hybrid && algorithm == Algorithm::DijkstraRelax;
+    if (mode == Mode::Cpu)
+    {
+        throw std::runtime_error("Mode is incompatible with algorithm.");
+    }
+    CUDA(cudaSetDevice(0));
+    cudaDeviceProp device_properties{};
+    CUDA(cudaGetDeviceProperties(&device_properties, 0));
+    if (options.launch.block > device_properties.maxThreadsPerBlock)
+    {
+        throw std::runtime_error("Block exceeds device limit.");
+    }
+    auto start = Clock::now();
+    Result result;
+    result.distances.resize(graph.n);
+    {
+        DeviceGraph device_graph(graph);
+        int grid_blocks = grid_size(graph.n, options.launch, device_properties),
+            threads_per_block = options.launch.block;
+        Buffer<Dist> distances(graph.n), next_distances(graph.n), relaxation_count(1);
+        Buffer<unsigned char> device_visited(graph.n);
+        Buffer<int> pending(graph.n), active(graph.n), members(graph.n), changed_flag(1);
+        Buffer<Key> block_minima(grid_blocks), selected_minimum(1);
+        Event event_start, event_end;
+        relaxation_count.zero();
+        CUDA(cudaDeviceSynchronize());
+        auto setup_end = Clock::now();
+        result.setup_ms = elapsed(start, setup_end);
+        CUDA(cudaEventRecord(event_start.e));
+        initialize<<<grid_blocks, threads_per_block>>>(distances.p, device_visited.p, pending.p,
+                                                       members.p, graph.n, source);
+        LAUNCHED();
+        auto find_minimum_gpu = [&](int kind) -> Key
+        {
+            find_min<<<grid_blocks, threads_per_block>>>(distances.p, device_visited.p, pending.p,
+                                                         graph.n, options.delta, kind,
+                                                         block_minima.p);
+            LAUNCHED();
+            finish_min<<<1, threads_per_block>>>(block_minima.p, grid_blocks, selected_minimum.p);
+            LAUNCHED();
+            Key key{};
+            selected_minimum.download(&key);
+            return key;
+        };
+        // Dwie WERSJE Dijkstry. W kazdej tylko jeden etap jest rownolegly.
+        if (is_dijkstra(algorithm))
+        {
+            std::vector<Dist> cpu_distances(graph.n, INF);
+            cpu_distances[source] = 0;
+            std::vector<unsigned char> cpu_visited(graph.n, 0);
+            for (Vertex iteration = 0; iteration < graph.n; ++iteration)
+            {
+                Key key{INF, 0xffffffffU};
+                if (hybrid_relax)
+                {
+                    for (Vertex v = 0; v < graph.n; ++v)
+                    {
+                        if (!cpu_visited[v] && cpu_distances[v] < key.value)
+                        {
+                            key = {cpu_distances[v], v};
+                        }
+                    }
+                    if (key.value >= INF)
+                    {
+                        break;
+                    }
+                    cpu_visited[key.vertex] = 1;
+                    selected_minimum.upload(&key);
+                }
+                else
+                {
+                    if (hybrid_min)
+                    {
+                        distances.upload(cpu_distances.data());
+                    }
+                    if (parallel_minimum)
+                    {
+                        key = find_minimum_gpu(0);
+                    }
+                    else
+                    {
+                        find_min_serial<<<1, 1>>>(distances.p, device_visited.p, graph.n,
+                                                  selected_minimum.p);
+                        LAUNCHED();
+                        selected_minimum.download(&key);
+                    }
+                    if (key.value >= INF)
+                    {
+                        break;
+                    }
+                    mark_used<<<1, 1>>>(device_visited.p, selected_minimum.p);
+                    LAUNCHED();
+                }
+                ++result.rounds;
+                if (hybrid_min)
+                {
+                    for (Offset e = graph.row[key.vertex]; e < graph.row[key.vertex + 1]; ++e)
+                    {
+                        if (options.stats)
+                        {
+                            ++result.relaxations;
+                        }
+                        auto v = graph.col[e];
+                        cpu_distances[v] =
+                            std::min(cpu_distances[v], add_distance(key.value, graph.weight[e]));
+                    }
+                }
+                else
+                {
+                    if (parallel_minimum)
+                    {
+                        // WERSJA 1 GPU: relaksacja jest celowo SEKWENCYJNA na GPU.
+                        dijkstra_relax<<<1, 1>>>(device_graph.row.p, device_graph.col.p,
+                                                 device_graph.w.p, distances.p, selected_minimum.p,
+                                                 relaxation_count.p, options.stats);
+                    }
+                    else
+                    {
+                        // WERSJA 2 GPU: tylko relaksacja jest ROWNOLEGLA.
+                        dijkstra_relax<<<grid_blocks, threads_per_block>>>(
+                            device_graph.row.p, device_graph.col.p, device_graph.w.p, distances.p,
+                            selected_minimum.p, relaxation_count.p, options.stats);
+                    }
+                    LAUNCHED();
+                    if (hybrid_relax)
+                    {
+                        distances.download(cpu_distances.data());
+                    }
+                }
+            }
+            if (hybrid_min)
+            {
+                distances.upload(cpu_distances.data());
+            }
+        }
+        // BELLMAN-FORD: dwubuforowe rundy, opcjonalnie podzial CPU/GPU.
+        else if (algorithm == Algorithm::BellmanFord)
+        {
+            Vertex split = hybrid ? split_vertices(graph, options.cpu_share) : 0;
+            std::vector<Dist> previous_cpu_distances(graph.n, INF), next_cpu_distances(graph.n);
+            previous_cpu_distances[source] = 0;
+            for (Vertex round = 0; round + 1 < graph.n; ++round)
+            {
+                changed_flag.zero();
+                ++result.rounds;
+                bellman_pull<<<grid_blocks, threads_per_block>>>(
+                    device_graph.inrow.p, device_graph.incol.p, device_graph.inw.p, distances.p,
+                    next_distances.p, split, graph.n, changed_flag.p, relaxation_count.p,
+                    options.stats);
+                LAUNCHED();
+                int changed = 0;
+                if (hybrid)
+                {
+                    // CPU prefix runs while the already-launched GPU suffix is in progress.
+                    for (Vertex v = 0; v < split; ++v)
+                    {
+                        Dist best = previous_cpu_distances[v];
+                        for (Offset e = graph.inrow[v]; e < graph.inrow[v + 1]; ++e)
+                        {
+                            if (options.stats)
+                            {
+                                ++result.relaxations;
+                            }
+                            best =
+                                std::min(best, add_distance(previous_cpu_distances[graph.incol[e]],
+                                                            graph.inweight[e]));
+                        }
+                        next_cpu_distances[v] = best;
+                    }
+                    CUDA(cudaMemcpy(next_cpu_distances.data() + split, next_distances.p + split,
+                                    (graph.n - split) * sizeof(Dist), cudaMemcpyDeviceToHost));
+                    CUDA(cudaMemcpy(next_distances.p, next_cpu_distances.data(),
+                                    split * sizeof(Dist), cudaMemcpyHostToDevice));
+                    for (Vertex v = 0; v < graph.n; ++v)
+                    {
+                        changed |= previous_cpu_distances[v] != next_cpu_distances[v];
+                    }
+                    previous_cpu_distances.swap(next_cpu_distances);
+                }
+                else
+                {
+                    changed_flag.download(&changed);
+                }
+                std::swap(distances.p, next_distances.p);
+                if (!changed)
+                {
+                    break;
+                }
+            }
+        }
+        // DELTA-STEPPING: kubelek i aktywne zbiory na CPU, relaksacje na GPU.
+        else if (hybrid)
+        {
+            std::vector<Dist> cpu_distances(graph.n, INF), next_cpu_distances(graph.n);
+            cpu_distances[source] = 0;
+            std::vector<int> waiting(graph.n, 0), selected(graph.n, 0), all_members(graph.n, 0);
+            waiting[source] = 1;
+            while (true)
+            {
+                Dist bucket = INF;
+                for (Vertex v = 0; v < graph.n; ++v)
+                {
+                    if (waiting[v])
+                    {
+                        bucket = std::min(bucket, cpu_distances[v] / options.delta);
+                    }
+                }
+                if (bucket == INF)
+                {
+                    break;
+                }
+                ++result.buckets;
+                std::fill(all_members.begin(), all_members.end(), 0);
+                auto relax = [&](const std::vector<int>& selection, bool light)
+                {
+                    active.upload(selection.data());
+                    CUDA(cudaMemcpy(next_distances.p, distances.p, graph.n * sizeof(Dist),
+                                    cudaMemcpyDeviceToDevice));
+                    delta_relax<<<grid_blocks, threads_per_block>>>(
+                        device_graph.row.p, device_graph.col.p, device_graph.w.p, distances.p,
+                        next_distances.p, active.p, graph.n, options.delta, light,
+                        relaxation_count.p, options.stats);
+                    LAUNCHED();
+                    next_distances.download(next_cpu_distances.data());
+                    for (Vertex v = 0; v < graph.n; ++v)
+                    {
+                        if (next_cpu_distances[v] < cpu_distances[v])
+                        {
+                            waiting[v] = 1;
+                        }
+                    }
+                    cpu_distances.swap(next_cpu_distances);
+                    std::swap(distances.p, next_distances.p);
+                };
+                while (true)
+                {
+                    bool any = false;
+                    for (Vertex v = 0; v < graph.n; ++v)
+                    {
+                        selected[v] = waiting[v] && cpu_distances[v] / options.delta == bucket;
+                        if (selected[v])
+                        {
+                            waiting[v] = 0;
+                            all_members[v] = 1;
+                            any = true;
+                        }
+                    }
+                    if (!any)
+                    {
+                        break;
+                    }
+                    ++result.rounds;
+                    relax(selected, true);
+                }
+                relax(all_members, false);
+            }
+        }
+        // DELTA-STEPPING: rowniez wybor kubelka i aktywnych zbiorow na GPU.
+        else
+        {
+            while (true)
+            {
+                Key key = find_minimum_gpu(1);
+                if (key.value >= INF)
+                {
+                    break;
+                }
+                ++result.buckets;
+                members.zero();
+                while (true)
+                {
+                    changed_flag.zero();
+                    select_bucket<<<grid_blocks, threads_per_block>>>(
+                        distances.p, pending.p, active.p, members.p, graph.n, selected_minimum.p,
+                        options.delta, changed_flag.p);
+                    LAUNCHED();
+                    int any = 0;
+                    changed_flag.download(&any);
+                    if (!any)
+                    {
+                        break;
+                    }
+                    ++result.rounds;
+                    CUDA(cudaMemcpy(next_distances.p, distances.p, graph.n * sizeof(Dist),
+                                    cudaMemcpyDeviceToDevice));
+                    delta_relax<<<grid_blocks, threads_per_block>>>(
+                        device_graph.row.p, device_graph.col.p, device_graph.w.p, distances.p,
+                        next_distances.p, active.p, graph.n, options.delta, true,
+                        relaxation_count.p, options.stats);
+                    LAUNCHED();
+                    apply_changes<<<grid_blocks, threads_per_block>>>(distances.p, next_distances.p,
+                                                                      pending.p, graph.n);
+                    LAUNCHED();
+                }
+                CUDA(cudaMemcpy(next_distances.p, distances.p, graph.n * sizeof(Dist),
+                                cudaMemcpyDeviceToDevice));
+                delta_relax<<<grid_blocks, threads_per_block>>>(
+                    device_graph.row.p, device_graph.col.p, device_graph.w.p, distances.p,
+                    next_distances.p, members.p, graph.n, options.delta, false, relaxation_count.p,
+                    options.stats);
+                LAUNCHED();
+                apply_changes<<<grid_blocks, threads_per_block>>>(distances.p, next_distances.p,
+                                                                  pending.p, graph.n);
+                LAUNCHED();
+            }
+        }
+        CUDA(cudaEventRecord(event_end.e));
+        CUDA(cudaEventSynchronize(event_end.e));
+        auto solve_end = Clock::now();
+        result.solve_ms = elapsed(setup_end, solve_end);
+        float interval = 0;
+        CUDA(cudaEventElapsedTime(&interval, event_start.e, event_end.e));
+        result.device_timeline_ms = interval;
+        distances.download(result.distances.data());
+        if (options.stats)
+        {
+            Dist device_count = 0;
+            relaxation_count.download(&device_count);
+            result.relaxations += device_count;
+        }
+        result.readback_ms = elapsed(solve_end, Clock::now());
+    } // buffer allocation, transfer and teardown are included in total_ms
+    result.total_ms = elapsed(start, Clock::now());
+    return result;
+}
+} // namespace sssp
