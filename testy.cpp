@@ -95,7 +95,8 @@ void self_test(bool require_cuda)
         {
             auto expected = independent_floyd(g, source);
             Options opt;
-            verify(expected, dijkstra_cpu_heap(g, source, opt).distances, g.name);
+            auto heap_reference = dijkstra_cpu_heap(g, source, opt);
+            verify(expected, heap_reference.distances, g.name);
             verify(expected, dijkstra_cpu_scan(g, source, opt).distances, g.name);
             checks += 2;
             for (Algorithm algorithm : {Algorithm::DijkstraMin, Algorithm::DijkstraRelax})
@@ -125,8 +126,11 @@ void self_test(bool require_cuda)
                     for (Mode mode : {Mode::Hybrid, Mode::Gpu, Mode::Tuned})
                     {
                         opt.launch = mode == Mode::Tuned ? Launch{128, 2} : Launch{256, 0};
-                        verify(expected, run_cuda(g, source, algorithm, mode, opt).distances,
+                        auto result = run_cuda(g, source, algorithm, mode, opt);
+                        verify(expected, result.distances,
                                g.name + "/" + algorithm_name(algorithm) + "/" + mode_name(mode));
+                        require(result.rounds == heap_reference.rounds,
+                                "Dijkstra processed vertices, including disconnected graphs");
                         ++checks;
                     }
                 }

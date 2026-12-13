@@ -444,7 +444,8 @@ Result run_cuda(const Graph& graph, Vertex source, Algorithm algorithm, Mode mod
         initialize<<<grid_blocks, threads_per_block>>>(distances.p, device_visited.p, pending.p,
                                                        members.p, graph.n, source);
         LAUNCHED();
-        auto find_minimum_gpu = [&](int kind) -> Key
+        // Wynik zostaje na GPU. Odczyt na CPU wykonujemy tylko tam, gdzie jest potrzebny.
+        auto launch_parallel_minimum = [&](int kind)
         {
             find_min<<<grid_blocks, threads_per_block>>>(distances.p, device_visited.p, pending.p,
                                                          graph.n, options.delta, kind,
@@ -453,9 +454,6 @@ Result run_cuda(const Graph& graph, Vertex source, Algorithm algorithm, Mode mod
             finish_min<<<1, threads_per_block>>>(block_minima.p, grid_blocks, selected_minimum.p,
                                                 kind == 0 ? device_visited.p : nullptr);
             LAUNCHED();
-            Key key{};
-            selected_minimum.download(&key);
-            return key;
         };
         // Dwie WERSJE Dijkstry. W kazdej tylko jeden etap jest rownolegly.
         if (is_dijkstra(algorithm))
@@ -490,21 +488,31 @@ Result run_cuda(const Graph& graph, Vertex source, Algorithm algorithm, Mode mod
                     }
                     if (parallel_minimum)
                     {
-                        key = find_minimum_gpu(0);
+                        launch_parallel_minimum(0);
                     }
                     else
                     {
                         find_min_serial<<<1, 1>>>(distances.p, device_visited.p, graph.n,
                                                   selected_minimum.p);
                         LAUNCHED();
-                        selected_minimum.download(&key);
                     }
-                    if (key.value >= INF)
+                    // Hybryda potrzebuje minimum do relaksacji na CPU.
+                    // GPU/GPU-tuned wykonuja n iteracji w tym samym strumieniu:
+                    // minimum -> relaksacja -> kolejne minimum, bez odczytu po kazdej iteracji.
+                    // Dla INF kernel relaksacji nic nie robi, takze w grafie niespojnym.
+                    if (hybrid_min)
                     {
-                        break;
+                        selected_minimum.download(&key);
+                        if (key.value >= INF)
+                        {
+                            break;
+                        }
                     }
                 }
-                ++result.rounds;
+                if (hybrid)
+                {
+                    ++result.rounds;
+                }
                 if (hybrid_min)
                 {
                     for (Offset e = graph.row[key.vertex]; e < graph.row[key.vertex + 1]; ++e)
@@ -673,7 +681,10 @@ Result run_cuda(const Graph& graph, Vertex source, Algorithm algorithm, Mode mod
         {
             while (true)
             {
-                Key key = find_minimum_gpu(1);
+                // Delta-stepping nadal wybiera na CPU, kiedy zakonczyc przetwarzanie kubelkow.
+                launch_parallel_minimum(1);
+                Key key{};
+                selected_minimum.download(&key);
                 if (key.value >= INF)
                 {
                     break;
@@ -725,6 +736,13 @@ Result run_cuda(const Graph& graph, Vertex source, Algorithm algorithm, Mode mod
         CUDA(cudaEventElapsedTime(&interval, event_start.e, event_end.e));
         result.device_timeline_ms = interval;
         distances.download(result.distances.data());
+        if (is_dijkstra(algorithm) && !hybrid)
+        {
+            // Kazdy wierzcholek o skonczonej odleglosci zostal przetworzony raz.
+            // Liczymy je po koncowym odczycie, bez dodatkowego transferu licznika.
+            result.rounds = static_cast<Dist>(std::count_if(
+                result.distances.begin(), result.distances.end(), [](Dist d) { return d < INF; }));
+        }
         if (options.stats)
         {
             Dist device_count = 0;
