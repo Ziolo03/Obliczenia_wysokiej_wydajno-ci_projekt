@@ -135,12 +135,45 @@ __global__ void initialize(Dist* d, unsigned char* used, int* pending, int* memb
     }
 }
 
+// Kazdy blok redukcji sklada sie z pelnych warpow (32 do 1024 watkow).
+__device__ Key warp_minimum(Key best)
+{
+    for (int offset = warpSize / 2; offset > 0; offset /= 2)
+    {
+        Key other;
+        other.value = __shfl_down_sync(0xffffffffU, best.value, offset);
+        other.vertex = __shfl_down_sync(0xffffffffU, best.vertex, offset);
+        best = better(best, other);
+    }
+    return best;
+}
+
+// Wynik calego bloku jest dostepny w watku 0.
+__device__ Key block_minimum(Key best)
+{
+    __shared__ Key warp_minima[32];
+    const unsigned lane = threadIdx.x % warpSize;
+    const unsigned warp = threadIdx.x / warpSize;
+    best = warp_minimum(best);
+    if (lane == 0)
+    {
+        warp_minima[warp] = best;
+    }
+    __syncthreads();
+
+    if (warp == 0)
+    {
+        best = lane < blockDim.x / warpSize ? warp_minima[lane] : Key{INF, 0xffffffffU};
+        best = warp_minimum(best);
+    }
+    return best;
+}
+
 // Pierwszy etap redukcji: kazdy blok znajduje swoje lokalne minimum.
 // kind=0: minimum odleglosci Dijkstry; kind=1: najmniejszy kubelek Delta-stepping.
 __global__ void find_min(const Dist* d, const unsigned char* used, const int* pending, Vertex n,
                          Dist delta, int kind, Key* partial)
 {
-    __shared__ Key shared[1024];
     Key best{INF, 0xffffffffU};
     for (Offset v = static_cast<Offset>(blockIdx.x) * blockDim.x + threadIdx.x; v < n;
          v += static_cast<Offset>(gridDim.x) * blockDim.x)
@@ -151,19 +184,10 @@ __global__ void find_min(const Dist* d, const unsigned char* used, const int* pe
             best = better(best, candidate);
         }
     }
-    shared[threadIdx.x] = best;
-    __syncthreads();
-    for (unsigned stride = blockDim.x / 2; stride; stride /= 2)
-    {
-        if (threadIdx.x < stride)
-        {
-            shared[threadIdx.x] = better(shared[threadIdx.x], shared[threadIdx.x + stride]);
-        }
-        __syncthreads();
-    }
+    best = block_minimum(best);
     if (threadIdx.x == 0)
     {
-        partial[blockIdx.x] = shared[0];
+        partial[blockIdx.x] = best;
     }
 }
 
@@ -192,28 +216,18 @@ __global__ void find_min_serial(const Dist* distances, unsigned char* visited,
 // visited == nullptr dla Delta-stepping, ktory nie uzywa zbioru odwiedzonych.
 __global__ void finish_min(const Key* partial, int count, Key* output, unsigned char* visited)
 {
-    __shared__ Key shared[1024];
     Key best{INF, 0xffffffffU};
     for (int i = threadIdx.x; i < count; i += blockDim.x)
     {
         best = better(best, partial[i]);
     }
-    shared[threadIdx.x] = best;
-    __syncthreads();
-    for (unsigned stride = blockDim.x / 2; stride; stride /= 2)
-    {
-        if (threadIdx.x < stride)
-        {
-            shared[threadIdx.x] = better(shared[threadIdx.x], shared[threadIdx.x + stride]);
-        }
-        __syncthreads();
-    }
+    best = block_minimum(best);
     if (threadIdx.x == 0)
     {
-        *output = shared[0];
-        if (visited != nullptr && shared[0].value < INF)
+        *output = best;
+        if (visited != nullptr && best.value < INF)
         {
-            visited[shared[0].vertex] = 1;
+            visited[best.vertex] = 1;
         }
     }
 }
