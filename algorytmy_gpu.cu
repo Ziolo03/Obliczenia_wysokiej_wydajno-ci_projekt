@@ -232,6 +232,32 @@ __global__ void finish_min(const Key* partial, int count, Key* output, unsigned 
     }
 }
 
+// Dijkstra-min: jeden watek przechodzi kolejno przez krawedzie wybranego wierzcholka.
+__global__ void dijkstra_relax_serial(const Offset* row, const Vertex* col, const Weight* weight,
+                                      Dist* distances, const Key* chosen, Dist* count, bool stats)
+{
+    const Key key = *chosen;
+    if (key.value >= INF)
+    {
+        return;
+    }
+    const Offset begin = row[key.vertex];
+    const Offset end = row[key.vertex + 1];
+    for (Offset edge = begin; edge < end; ++edge)
+    {
+        const Vertex target = col[edge];
+        const Dist candidate = plus(key.value, weight[edge]);
+        if (candidate < distances[target])
+        {
+            distances[target] = candidate;
+        }
+    }
+    if (stats)
+    {
+        *count += end - begin;
+    }
+}
+
 // Dijkstra: watki dziela krawedzie JEDNEGO wybranego wierzcholka.
 // atomicMin zabezpiecza tez przypadek krawedzi rownoleglych.
 __global__ void dijkstra_relax(const Offset* row, const Vertex* col, const Weight* w, Dist* d,
@@ -545,9 +571,9 @@ Result run_cuda(const Graph& graph, Vertex source, Algorithm algorithm, Mode mod
                     if (parallel_minimum)
                     {
                         // WERSJA 1 GPU: relaksacja jest celowo SEKWENCYJNA na GPU.
-                        dijkstra_relax<<<1, 1>>>(device_graph.row.p, device_graph.col.p,
-                                                 device_graph.w.p, distances.p, selected_minimum.p,
-                                                 relaxation_count.p, options.stats);
+                        dijkstra_relax_serial<<<1, 1>>>(
+                            device_graph.row.p, device_graph.col.p, device_graph.w.p, distances.p,
+                            selected_minimum.p, relaxation_count.p, options.stats);
                     }
                     else
                     {
