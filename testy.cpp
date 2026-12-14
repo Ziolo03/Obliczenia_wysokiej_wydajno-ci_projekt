@@ -104,7 +104,8 @@ void self_test(bool require_cuda)
             verify(expected, heap_reference.distances, g.name);
             verify(expected, dijkstra_cpu_scan(g, source, opt).distances, g.name);
             checks += 2;
-            for (Algorithm algorithm : {Algorithm::DijkstraMin, Algorithm::DijkstraRelax})
+            for (Algorithm algorithm : {Algorithm::DijkstraMin, Algorithm::DijkstraRelax,
+                                        Algorithm::DijkstraBoth})
             {
                 for (int threads : {1, 4})
                 {
@@ -126,6 +127,16 @@ void self_test(bool require_cuda)
             if (gpu)
             {
                 opt.delta = 4;
+                for (double share : {0.1, 0.2, 0.5, 0.9})
+                {
+                    opt.cpu_share = share;
+                    auto result = run_cuda(g, source, Algorithm::DijkstraBoth, Mode::Hybrid, opt);
+                    verify(expected, result.distances, g.name + "/dijkstra-both-hybrid");
+                    require(result.rounds == heap_reference.rounds, "hybrid processed vertices");
+                    require(result.cpu_threads_used == opt.cpu_threads, "hybrid OpenMP team");
+                    ++checks;
+                }
+                opt.cpu_share = 0.2;
                 for (Launch launch : {Launch{32, 0}, Launch{128, 2},
                                       Launch{256, 0}, Launch{512, 4}})
                 {
@@ -201,6 +212,23 @@ void self_test(bool require_cuda)
             auto cpu = run_cpu(tiny, 0, alg, opt, alg == Algorithm::DijkstraBoth);
             auto device = run_cuda(tiny, 0, alg, Mode::Gpu, opt);
             require(cpu.relaxations == device.relaxations, "diagnostic relaxation count");
+            ++checks;
+        }
+    }
+    if (gpu)
+    {
+        auto duplicates = make_graph(5, {{0, 1, 9}, {0, 1, 2}, {1, 2, 3},
+                                         {2, 3, 4}, {3, 4, 1}, {0, 4, 25}}, "both-stats");
+        Options options;
+        options.stats = true;
+        auto reference = dijkstra_cpu_heap(duplicates, 0, options);
+        for (Mode mode : {Mode::Cpu, Mode::Hybrid, Mode::Gpu})
+        {
+            auto result = mode == Mode::Cpu
+                ? run_cpu(duplicates, 0, Algorithm::DijkstraBoth, options)
+                : run_cuda(duplicates, 0, Algorithm::DijkstraBoth, mode, options);
+            verify(reference.distances, result.distances, "both counters");
+            require(result.relaxations == reference.relaxations, "both candidate count");
             ++checks;
         }
     }

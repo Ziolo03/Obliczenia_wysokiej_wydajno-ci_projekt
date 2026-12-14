@@ -248,6 +248,73 @@ Result dijkstra_cpu_parallel_relax(const Graph& graph, Vertex source, const Opti
     return result;
 }
 
+
+// Oba etapy rownolegle w jednym zespole OpenMP utrzymywanym przez cala petle.
+Result dijkstra_cpu_parallel_both(const Graph& graph, Vertex source, const Options& options)
+{
+    Result result;
+    result.distances.assign(graph.n, INF);
+    result.distances[source] = 0;
+    std::vector<unsigned char> visited(graph.n, 0);
+    std::vector<omp_lock_t> locks(graph.n);
+    for (Vertex vertex = 0; vertex < graph.n; ++vertex)
+        omp_init_lock(&locks[vertex]);
+    using Candidate = std::pair<Dist, Vertex>;
+    std::vector<Candidate> minima(options.cpu_threads, {INF, graph.n});
+    Candidate chosen{INF, graph.n};
+    Dist round_relaxations = 0;
+    omp_set_dynamic(0);
+
+#pragma omp parallel num_threads(options.cpu_threads)
+    {
+#pragma omp single
+        result.cpu_threads_used = omp_get_num_threads();
+        for (Vertex iteration = 0; iteration < graph.n; ++iteration)
+        {
+            Candidate local{INF, graph.n};
+#pragma omp for schedule(static) nowait
+            for (int vertex = 0; vertex < static_cast<int>(graph.n); ++vertex)
+            {
+                if (!visited[vertex])
+                    local = std::min(local, Candidate{result.distances[vertex], vertex});
+            }
+            minima[omp_get_thread_num()] = local;
+#pragma omp barrier
+#pragma omp single
+            {
+                chosen = {INF, graph.n};
+                for (int thread = 0; thread < result.cpu_threads_used; ++thread)
+                    chosen = std::min(chosen, minima[thread]);
+                round_relaxations = 0;
+                if (chosen.first < INF)
+                {
+                    visited[chosen.second] = 1;
+                    ++result.rounds;
+                }
+            }
+            if (chosen.first >= INF)
+                break;
+#pragma omp for schedule(static) reduction(+ : round_relaxations)
+            for (std::int64_t edge = static_cast<std::int64_t>(graph.row[chosen.second]);
+                 edge < static_cast<std::int64_t>(graph.row[chosen.second + 1]); ++edge)
+            {
+                Vertex target = graph.col[edge];
+                Dist candidate = add_distance(chosen.first, graph.weight[edge]);
+                omp_set_lock(&locks[target]);
+                result.distances[target] = std::min(result.distances[target], candidate);
+                omp_unset_lock(&locks[target]);
+                if (options.stats)
+                    ++round_relaxations;
+            }
+#pragma omp single
+            result.relaxations += round_relaxations;
+        }
+    }
+    for (Vertex vertex = 0; vertex < graph.n; ++vertex)
+        omp_destroy_lock(&locks[vertex]);
+    return result;
+}
+
 // Bellman-Ford: odczyt z poprzedniej rundy, zapis do osobnego bufora.
 Result bellman_ford_cpu(const Graph& graph, Vertex source, const Options& options)
 {
@@ -469,11 +536,8 @@ Result run_cpu(const Graph& graph, Vertex source, Algorithm algorithm, const Opt
         }
         break;
     case Algorithm::DijkstraBoth:
-        if (!use_heap)
-        {
-            throw std::runtime_error("Dijkstra-both is a GPU experiment; use heap for CPU reference.");
-        }
-        result = dijkstra_cpu_heap(graph, source, options);
+        result = use_heap ? dijkstra_cpu_heap(graph, source, options)
+                          : dijkstra_cpu_parallel_both(graph, source, options);
         break;
     case Algorithm::BellmanFord:
         result = bellman_ford_cpu(graph, source, options);

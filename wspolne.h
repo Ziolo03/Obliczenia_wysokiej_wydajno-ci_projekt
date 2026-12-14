@@ -107,6 +107,7 @@ Result dijkstra_cpu_scan(const Graph&, Vertex, const Options&);
 Result dijkstra_cpu_heap(const Graph&, Vertex, const Options&);
 Result dijkstra_cpu_parallel_min(const Graph&, Vertex, const Options&);
 Result dijkstra_cpu_parallel_relax(const Graph&, Vertex, const Options&);
+Result dijkstra_cpu_parallel_both(const Graph&, Vertex, const Options&);
 Result bellman_ford_cpu(const Graph&, Vertex, const Options&);
 Result delta_stepping_cpu(const Graph&, Vertex, const Options&);
 Result run_cuda(const Graph&, Vertex, Algorithm, Mode, const Options&);

@@ -86,7 +86,7 @@ void print_benchmark(const Graph& graph, Vertex source, Algorithm algorithm, Mod
     if (mode != Mode::Cpu)
     {
         block = options.launch.block;
-        grid = cuda_effective_grid(graph.n, options.launch);
+        grid = algorithm == Algorithm::DijkstraBoth ? 1 : cuda_effective_grid(graph.n, options.launch);
     }
 
     std::cout << std::left << std::fixed << std::setprecision(4) << std::setw(22)
@@ -96,7 +96,7 @@ void print_benchmark(const Graph& graph, Vertex source, Algorithm algorithm, Mod
     summary_csv << std::setprecision(10) << algorithm_name(algorithm) << ',' << label << ','
                 << total_median << ',' << solve_median << ',' << block << ',' << grid << ','
                 << (mode == Mode::Cpu      ? diagnostic.cpu_threads_used
-                    : mode == Mode::Hybrid ? 1
+                    : mode == Mode::Hybrid ? diagnostic.cpu_threads_used
                                            : 0)
                 << ',' << diagnostic.rounds << ',' << diagnostic.buckets << ','
                 << diagnostic.relaxations << ",true\n";

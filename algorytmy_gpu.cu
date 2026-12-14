@@ -2,6 +2,7 @@
 #include <cuda_runtime.h>
 #include <cuda_profiler_api.h>
 #include <cmath>
+#include <omp.h>
 #include <sstream>
 #include <stdexcept>
 #include <utility>
@@ -306,6 +307,69 @@ __global__ void dijkstra_relax(const Offset* row, const Vertex* col, const Weigh
     }
 }
 
+
+// Jeden blok moze bezpiecznie synchronizowac wszystkie watki obu etapow.
+__device__ Key minimum_in_block(const Dist* distances, const unsigned char* visited,
+                                Vertex begin, Vertex n)
+{
+    Key best{INF, 0xffffffffU};
+    for (Offset vertex = static_cast<Offset>(begin) + threadIdx.x; vertex < n;
+         vertex += blockDim.x)
+    {
+        if (!visited[vertex])
+            best = better(best, Key{distances[vertex], static_cast<Vertex>(vertex)});
+    }
+    return block_minimum(best);
+}
+
+__global__ void dijkstra_both_persistent(const Offset* row, const Vertex* col, const Weight* weight,
+                                        Dist* distances, unsigned char* visited, Vertex n,
+                                        Dist* count, bool stats)
+{
+    __shared__ Key chosen;
+    for (Vertex iteration = 0; iteration < n; ++iteration)
+    {
+        Key best = minimum_in_block(distances, visited, 0, n);
+        if (threadIdx.x == 0)
+            chosen = best;
+        __syncthreads();
+        if (chosen.value >= INF)
+            return;
+        if (threadIdx.x == 0)
+            visited[chosen.vertex] = 1;
+        for (Offset edge = row[chosen.vertex] + threadIdx.x; edge < row[chosen.vertex + 1];
+             edge += blockDim.x)
+        {
+            atomicMin(distances + col[edge], plus(chosen.value, weight[edge]));
+            if (stats)
+                atomicAdd(count, 1ULL);
+        }
+        // Zapisy odleglosci musza byc widoczne przed nastepnym wyborem minimum.
+        __syncthreads();
+    }
+}
+
+// GPU posiada cele [begin,n). Po relaksacji zwraca minimum do nastepnego kroku.
+__global__ void dijkstra_hybrid_step(const Offset* row, const Vertex* col, const Weight* weight,
+                                    Dist* distances, unsigned char* visited, Vertex begin, Vertex n,
+                                    Key* selected, Dist* count, bool stats)
+{
+    const Key chosen = *selected;
+    if (threadIdx.x == 0 && chosen.vertex >= begin)
+        visited[chosen.vertex] = 1;
+    for (Offset edge = row[chosen.vertex] + threadIdx.x; edge < row[chosen.vertex + 1];
+         edge += blockDim.x)
+    {
+        atomicMin(distances + col[edge], plus(chosen.value, weight[edge]));
+        if (stats)
+            atomicAdd(count, 1ULL);
+    }
+    __syncthreads();
+    Key best = minimum_in_block(distances, visited, begin, n);
+    if (threadIdx.x == 0)
+        *selected = best;
+}
+
 // Bellman-Ford: jeden watek oblicza next[v] z krawedzi wchodzacych do v.
 // Wszystkie odczyty sa z prev. Nie ma wspolbieznych zapisow do next[v].
 __global__ void bellman_pull(const Offset* row, const Vertex* col, const Weight* w,
@@ -406,6 +470,134 @@ int grid_size(Vertex n, const Launch& launch, const cudaDeviceProp& prop)
     return static_cast<int>(std::max(1ULL, std::min(required, cap)));
 }
 
+
+// Blokady chronia rownolegle krawedzie do tego samego celu po stronie CPU.
+struct VertexLocks
+{
+    std::vector<omp_lock_t> locks;
+    explicit VertexLocks(Vertex n) : locks(n)
+    {
+        for (auto& lock : locks)
+            omp_init_lock(&lock);
+    }
+    ~VertexLocks()
+    {
+        for (auto& lock : locks)
+            omp_destroy_lock(&lock);
+    }
+};
+
+Result dijkstra_both_hybrid(const Graph& graph, Vertex source, const Options& options)
+{
+    auto start = Clock::now();
+    Result result;
+    result.distances.resize(graph.n);
+    {
+        // Staly udzial dotyczy liczby wierzcholkow docelowych.
+        Vertex split = graph.n < 2 ? 0 : std::max<Vertex>(1, std::min<Vertex>(
+            graph.n - 1, static_cast<Vertex>(graph.n * options.cpu_share)));
+        std::vector<Edge> cpu_edges, gpu_edges;
+        for (Vertex u = 0; u < graph.n; ++u)
+        {
+            for (Offset edge = graph.row[u]; edge < graph.row[u + 1]; ++edge)
+            {
+                Edge entry{u, graph.col[edge], graph.weight[edge]};
+                if (entry.v < split)
+                    cpu_edges.push_back(entry);
+                else
+                    gpu_edges.push_back(entry);
+            }
+        }
+        Graph cpu_graph = make_graph(graph.n, cpu_edges, "cpu-owned-targets");
+        Graph gpu_graph = make_graph(graph.n, gpu_edges, "gpu-owned-targets");
+        DeviceGraph device_graph(gpu_graph);
+        Buffer<Dist> distances(graph.n), relaxation_count(1);
+        Buffer<unsigned char> visited(graph.n);
+        Buffer<int> pending(graph.n), members(graph.n);
+        Buffer<Key> selected(1);
+        std::vector<Dist> cpu_distances(split, INF);
+        std::vector<unsigned char> cpu_visited(split, 0);
+        VertexLocks vertex_locks(split);
+        if (source < split)
+            cpu_distances[source] = 0;
+        Key cpu_min{source < split ? 0ULL : INF, source};
+        Key gpu_min{source >= split ? 0ULL : INF, source};
+        Event event_start, event_end;
+        omp_set_dynamic(0);
+        relaxation_count.zero();
+        CUDA(cudaDeviceSynchronize());
+        auto setup_end = Clock::now();
+        result.setup_ms = elapsed(start, setup_end);
+        CUDA(cudaEventRecord(event_start.e));
+        initialize<<<1, options.launch.block>>>(distances.p, visited.p, pending.p, members.p,
+                                                graph.n, source);
+        LAUNCHED();
+        for (Vertex iteration = 0; iteration < graph.n; ++iteration)
+        {
+            const Key chosen = better(cpu_min, gpu_min);
+            if (chosen.value >= INF)
+                break;
+            ++result.rounds;
+            if (chosen.vertex < split)
+                cpu_visited[chosen.vertex] = 1;
+            selected.upload(&chosen);
+            dijkstra_hybrid_step<<<1, options.launch.block>>>(
+                device_graph.row.p, device_graph.col.p, device_graph.w.p, distances.p,
+                visited.p, split, graph.n, selected.p, relaxation_count.p, options.stats);
+            LAUNCHED();
+            cpu_min = {INF, 0xffffffffU};
+            Dist cpu_relaxations = 0;
+#pragma omp parallel num_threads(options.cpu_threads) reduction(+ : cpu_relaxations)
+            {
+                if (omp_get_thread_num() == 0)
+                    result.cpu_threads_used = omp_get_num_threads();
+#pragma omp for schedule(static)
+                for (std::int64_t edge = static_cast<std::int64_t>(cpu_graph.row[chosen.vertex]);
+                     edge < static_cast<std::int64_t>(cpu_graph.row[chosen.vertex + 1]); ++edge)
+                {
+                    Vertex target = cpu_graph.col[edge];
+                    Dist candidate = add_distance(chosen.value, cpu_graph.weight[edge]);
+                    omp_set_lock(&vertex_locks.locks[target]);
+                    cpu_distances[target] = std::min(cpu_distances[target], candidate);
+                    omp_unset_lock(&vertex_locks.locks[target]);
+                    if (options.stats)
+                        ++cpu_relaxations;
+                }
+                Key local{INF, 0xffffffffU};
+#pragma omp for schedule(static) nowait
+                for (std::int64_t vertex = 0; vertex < split; ++vertex)
+                {
+                    if (!cpu_visited[vertex])
+                        local = better(local, Key{cpu_distances[vertex], static_cast<Vertex>(vertex)});
+                }
+#pragma omp critical(dijkstra_hybrid_minimum)
+                cpu_min = better(cpu_min, local);
+            }
+            result.relaxations += cpu_relaxations;
+            selected.download(&gpu_min);
+        }
+        CUDA(cudaEventRecord(event_end.e));
+        CUDA(cudaEventSynchronize(event_end.e));
+        auto solve_end = Clock::now();
+        result.solve_ms = elapsed(setup_end, solve_end);
+        float interval = 0;
+        CUDA(cudaEventElapsedTime(&interval, event_start.e, event_end.e));
+        result.device_timeline_ms = interval;
+        CUDA(cudaMemcpy(result.distances.data() + split, distances.p + split,
+                        (graph.n - split) * sizeof(Dist), cudaMemcpyDeviceToHost));
+        std::copy(cpu_distances.begin(), cpu_distances.end(), result.distances.begin());
+        if (options.stats)
+        {
+            Dist gpu_relaxations = 0;
+            relaxation_count.download(&gpu_relaxations);
+            result.relaxations += gpu_relaxations;
+        }
+        result.readback_ms = elapsed(solve_end, Clock::now());
+    }
+    result.total_ms = elapsed(start, Clock::now());
+    return result;
+}
+
 Vertex split_vertices(const Graph& g, double share)
 {
     if (g.n < 2)
@@ -478,11 +670,7 @@ Result run_cuda(const Graph& graph, Vertex source, Algorithm algorithm, Mode mod
     bool hybrid = mode == Mode::Hybrid;
     bool parallel_minimum = algorithm == Algorithm::DijkstraMin ||
                             algorithm == Algorithm::DijkstraBoth;
-    if (algorithm == Algorithm::DijkstraBoth && mode != Mode::Gpu)
-    {
-        throw std::runtime_error("Dijkstra-both requires GPU mode.");
-    }
-    bool hybrid_min = hybrid && parallel_minimum;
+    bool hybrid_min = hybrid && algorithm == Algorithm::DijkstraMin;
     bool hybrid_relax = hybrid && algorithm == Algorithm::DijkstraRelax;
     if (mode == Mode::Cpu)
     {
@@ -495,12 +683,19 @@ Result run_cuda(const Graph& graph, Vertex source, Algorithm algorithm, Mode mod
     {
         throw std::runtime_error("Block exceeds device limit.");
     }
+    if (algorithm == Algorithm::DijkstraBoth && hybrid)
+    {
+        if (options.cpu_threads < 1 || options.cpu_threads > 256)
+            throw std::runtime_error("Invalid CPU thread count.");
+        return dijkstra_both_hybrid(graph, source, options);
+    }
     auto start = Clock::now();
     Result result;
     result.distances.resize(graph.n);
     {
         DeviceGraph device_graph(graph);
-        int grid_blocks = grid_size(graph.n, options.launch, device_properties),
+        int grid_blocks = algorithm == Algorithm::DijkstraBoth
+                              ? 1 : grid_size(graph.n, options.launch, device_properties),
             threads_per_block = options.launch.block;
         Buffer<Dist> distances(graph.n), next_distances(graph.n), relaxation_count(1);
         Buffer<unsigned char> device_visited(graph.n);
@@ -527,7 +722,14 @@ Result run_cuda(const Graph& graph, Vertex source, Algorithm algorithm, Mode mod
             LAUNCHED();
         };
         // Dijkstra-min i Dijkstra-relax rownolegla jeden etap, Dijkstra-both oba.
-        if (is_dijkstra(algorithm))
+        if (algorithm == Algorithm::DijkstraBoth)
+        {
+            dijkstra_both_persistent<<<1, threads_per_block>>>(
+                device_graph.row.p, device_graph.col.p, device_graph.w.p, distances.p,
+                device_visited.p, graph.n, relaxation_count.p, options.stats);
+            LAUNCHED();
+        }
+        else if (is_dijkstra(algorithm))
         {
             std::vector<Dist> cpu_distances(graph.n, INF);
             cpu_distances[source] = 0;
