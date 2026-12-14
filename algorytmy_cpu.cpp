@@ -468,6 +468,13 @@ Result run_cpu(const Graph& graph, Vertex source, Algorithm algorithm, const Opt
             result = dijkstra_cpu_parallel_relax(graph, source, options);
         }
         break;
+    case Algorithm::DijkstraBoth:
+        if (!use_heap)
+        {
+            throw std::runtime_error("Dijkstra-both is a GPU experiment; use heap for CPU reference.");
+        }
+        result = dijkstra_cpu_heap(graph, source, options);
+        break;
     case Algorithm::BellmanFord:
         result = bellman_ford_cpu(graph, source, options);
         break;
@@ -507,6 +514,8 @@ std::string algorithm_name(Algorithm algorithm)
         return "dijkstra-min";
     case Algorithm::DijkstraRelax:
         return "dijkstra-relax";
+    case Algorithm::DijkstraBoth:
+        return "dijkstra-both";
     case Algorithm::BellmanFord:
         return "bellman-ford";
     case Algorithm::Delta:
@@ -531,7 +540,8 @@ std::string mode_name(Mode mode)
 
 bool is_dijkstra(Algorithm algorithm)
 {
-    return algorithm == Algorithm::DijkstraMin || algorithm == Algorithm::DijkstraRelax;
+    return algorithm == Algorithm::DijkstraMin || algorithm == Algorithm::DijkstraRelax ||
+           algorithm == Algorithm::DijkstraBoth;
 }
 
 } // namespace sssp

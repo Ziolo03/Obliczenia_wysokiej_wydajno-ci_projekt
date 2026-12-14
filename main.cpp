@@ -30,7 +30,7 @@ int run_profile(int argc, char* argv[])
     if (argc < 4 || argc > 6)
     {
         throw std::runtime_error(
-            "Uzycie: program.exe profil <dijkstra-min|dijkstra-relax|bellman-ford|delta> "
+            "Uzycie: program.exe profil <dijkstra-min|dijkstra-relax|dijkstra-both|bellman-ford|delta> "
             "<cpu|cpu+gpu|gpu> [plik.tsp [rozmiar_bloku]]");
     }
 
@@ -40,6 +40,8 @@ int run_profile(int argc, char* argv[])
         algorithm = Algorithm::DijkstraMin;
     else if (selected_algorithm == "dijkstra-relax")
         algorithm = Algorithm::DijkstraRelax;
+    else if (selected_algorithm == "dijkstra-both")
+        algorithm = Algorithm::DijkstraBoth;
     else if (selected_algorithm == "bellman-ford")
         algorithm = Algorithm::BellmanFord;
     else if (selected_algorithm == "delta")
@@ -57,6 +59,9 @@ int run_profile(int argc, char* argv[])
         mode = Mode::Gpu;
     else
         throw std::runtime_error("Nieznany wariant: " + selected_mode);
+
+    if (algorithm == Algorithm::DijkstraBoth && mode != Mode::Gpu)
+        throw std::runtime_error("Dijkstra-both jest dodatkowym wariantem dostepnym w trybie gpu.");
 
     Graph graph = load_graph(argc >= 5 ? argv[4] : "gr666.tsp", GRAPH_TOPOLOGY, NEIGHBOURS);
     if (SOURCE_VERTEX >= graph.n)
@@ -188,7 +193,8 @@ int run_program(int argc, char* argv[])
         raw_csv << "algorytm,wariant,powtorzenie,total_ms,solve_ms,poprawny\n";
 
         std::cout << "\nDijkstra-min: rownolegle minimum, sekwencyjna relaksacja.\n"
-                  << "Dijkstra-relax: sekwencyjne minimum, rownolegla relaksacja.\n\n";
+                  << "Dijkstra-relax: sekwencyjne minimum, rownolegla relaksacja.\n"
+                  << "Dijkstra-both / gpu: rownolegle minimum i relaksacja.\n\n";
         std::cout << std::left << std::setw(22) << "Algorytm / wersja" << std::setw(16) << "Wariant"
                   << std::setw(16) << "Caly czas [ms]" << std::setw(16) << "Solve [ms]"
                   << "Wynik\n";
@@ -211,6 +217,13 @@ int run_program(int argc, char* argv[])
                             reference_result.distances, summary_csv, raw_csv);
             print_benchmark(graph, SOURCE_VERTEX, algorithm, Mode::Gpu, options, REPETITIONS,
                             reference_result.distances, summary_csv, raw_csv);
+        }
+
+        // Dodatkowy eksperyment GPU z oboma etapami rownoleglymi.
+        if (gpu_available)
+        {
+            print_benchmark(graph, SOURCE_VERTEX, Algorithm::DijkstraBoth, Mode::Gpu, options,
+                            REPETITIONS, reference_result.distances, summary_csv, raw_csv);
         }
 
         if (!summary_csv || !raw_csv)

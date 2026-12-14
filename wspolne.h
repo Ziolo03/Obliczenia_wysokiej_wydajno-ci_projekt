@@ -50,6 +50,7 @@ enum class Algorithm
 {
     DijkstraMin,
     DijkstraRelax,
+    DijkstraBoth,
     BellmanFord,
     Delta
 };

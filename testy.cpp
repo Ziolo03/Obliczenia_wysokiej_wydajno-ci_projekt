@@ -126,6 +126,16 @@ void self_test(bool require_cuda)
             if (gpu)
             {
                 opt.delta = 4;
+                for (Launch launch : {Launch{32, 0}, Launch{128, 2},
+                                      Launch{256, 0}, Launch{512, 4}})
+                {
+                    opt.launch = launch;
+                    auto result = run_cuda(g, source, Algorithm::DijkstraBoth, Mode::Gpu, opt);
+                    verify(expected, result.distances, g.name + "/dijkstra-both");
+                    require(result.rounds == heap_reference.rounds,
+                            "Dijkstra-both processed vertices, including disconnected graphs");
+                    ++checks;
+                }
                 for (Algorithm algorithm : {Algorithm::DijkstraMin, Algorithm::DijkstraRelax})
                 {
                     for (const auto& [mode, launch] : gpu_configurations)
@@ -166,7 +176,7 @@ void self_test(bool require_cuda)
         for (Launch cfg : std::vector<Launch>{{128, 2}, {256, 0}, {512, 4}})
         {
             opt.launch = cfg;
-            for (auto alg : {Algorithm::DijkstraMin, Algorithm::DijkstraRelax,
+            for (auto alg : {Algorithm::DijkstraMin, Algorithm::DijkstraRelax, Algorithm::DijkstraBoth,
                              Algorithm::BellmanFord, Algorithm::Delta})
             {
                 verify(reference, run_cuda(g, 0, alg, Mode::Gpu, opt).distances, "multi-block");
@@ -176,7 +186,7 @@ void self_test(bool require_cuda)
         auto strided = random_graph(15000, 12, 17321);
         auto strided_reference = run_cpu(strided, 0, Algorithm::DijkstraMin, opt, true).distances;
         opt.launch = {128, 1};
-        for (auto alg : {Algorithm::DijkstraMin, Algorithm::BellmanFord, Algorithm::Delta})
+        for (auto alg : {Algorithm::DijkstraMin, Algorithm::DijkstraBoth, Algorithm::BellmanFord, Algorithm::Delta})
         {
             verify(strided_reference, run_cuda(strided, 0, alg, Mode::Gpu, opt).distances,
                    "capped grid-stride traversal");
@@ -185,10 +195,10 @@ void self_test(bool require_cuda)
         auto tiny = make_graph(4, {{0, 1, 4}, {1, 2, 4}, {2, 3, 4}}, "stats");
         opt.delta = 4;
         opt.stats = true;
-        for (auto alg : {Algorithm::DijkstraMin, Algorithm::DijkstraRelax, Algorithm::BellmanFord,
-                         Algorithm::Delta})
+        for (auto alg : {Algorithm::DijkstraMin, Algorithm::DijkstraRelax, Algorithm::DijkstraBoth,
+                         Algorithm::BellmanFord, Algorithm::Delta})
         {
-            auto cpu = run_cpu(tiny, 0, alg, opt);
+            auto cpu = run_cpu(tiny, 0, alg, opt, alg == Algorithm::DijkstraBoth);
             auto device = run_cuda(tiny, 0, alg, Mode::Gpu, opt);
             require(cpu.relaxations == device.relaxations, "diagnostic relaxation count");
             ++checks;

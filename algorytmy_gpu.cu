@@ -476,7 +476,12 @@ Result run_cuda(const Graph& graph, Vertex source, Algorithm algorithm, Mode mod
         throw std::runtime_error("CPU share must be strictly between zero and one.");
     }
     bool hybrid = mode == Mode::Hybrid;
-    bool parallel_minimum = algorithm == Algorithm::DijkstraMin;
+    bool parallel_minimum = algorithm == Algorithm::DijkstraMin ||
+                            algorithm == Algorithm::DijkstraBoth;
+    if (algorithm == Algorithm::DijkstraBoth && mode != Mode::Gpu)
+    {
+        throw std::runtime_error("Dijkstra-both requires GPU mode.");
+    }
     bool hybrid_min = hybrid && parallel_minimum;
     bool hybrid_relax = hybrid && algorithm == Algorithm::DijkstraRelax;
     if (mode == Mode::Cpu)
@@ -521,7 +526,7 @@ Result run_cuda(const Graph& graph, Vertex source, Algorithm algorithm, Mode mod
                                                 kind == 0 ? device_visited.p : nullptr);
             LAUNCHED();
         };
-        // Dwie WERSJE Dijkstry. W kazdej tylko jeden etap jest rownolegly.
+        // Dijkstra-min i Dijkstra-relax rownolegla jeden etap, Dijkstra-both oba.
         if (is_dijkstra(algorithm))
         {
             std::vector<Dist> cpu_distances(graph.n, INF);
@@ -594,7 +599,7 @@ Result run_cuda(const Graph& graph, Vertex source, Algorithm algorithm, Mode mod
                 }
                 else
                 {
-                    if (parallel_minimum)
+                    if (algorithm == Algorithm::DijkstraMin)
                     {
                         // WERSJA 1 GPU: relaksacja jest celowo SEKWENCYJNA na GPU.
                         dijkstra_relax_serial<<<1, 1>>>(
@@ -603,7 +608,7 @@ Result run_cuda(const Graph& graph, Vertex source, Algorithm algorithm, Mode mod
                     }
                     else
                     {
-                        // WERSJA 2 GPU: tylko relaksacja jest ROWNOLEGLA.
+                        // Dijkstra-relax i Dijkstra-both relaksuja krawedzie ROWNOLEGLE.
                         dijkstra_relax<<<grid_blocks, threads_per_block>>>(
                             device_graph.row.p, device_graph.col.p, device_graph.w.p, distances.p,
                             selected_minimum.p, relaxation_count.p, options.stats);
