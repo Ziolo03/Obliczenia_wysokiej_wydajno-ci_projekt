@@ -23,7 +23,7 @@ const double CPU_SHARE = 0.20;                 // Czesc pracy CPU w hybrydzie Be
 const std::string GRAPH_TOPOLOGY = "complete"; // "complete" albo "knn".
 const unsigned NEIGHBOURS = 8;                 // Uzywane tylko dla "knn".
 
-// Jedno wykonanie do Nsight. Rozgrzewka, strojenie i kontrola poprawnosci
+// Jedno wykonanie do Nsight. Rozgrzewka i kontrola poprawnosci
 // sa poza zakresem cudaProfilerStart/cudaProfilerStop.
 int run_profile(int argc, char* argv[])
 {
@@ -31,7 +31,7 @@ int run_profile(int argc, char* argv[])
     {
         throw std::runtime_error(
             "Uzycie: program.exe profil <dijkstra-min|dijkstra-relax|bellman-ford|delta> "
-            "<cpu|cpu+gpu|gpu|gpu-tuned> [plik.tsp [rozmiar_bloku]]");
+            "<cpu|cpu+gpu|gpu> [plik.tsp [rozmiar_bloku]]");
     }
 
     Algorithm algorithm;
@@ -55,8 +55,6 @@ int run_profile(int argc, char* argv[])
         mode = Mode::Hybrid;
     else if (selected_mode == "gpu")
         mode = Mode::Gpu;
-    else if (selected_mode == "gpu-tuned")
-        mode = Mode::Tuned;
     else
         throw std::runtime_error("Nieznany wariant: " + selected_mode);
 
@@ -87,15 +85,6 @@ int run_profile(int argc, char* argv[])
         throw std::runtime_error("GPU niedostepne: " + reason);
 
     Result reference = run_cpu(graph, SOURCE_VERTEX, algorithm, options, true);
-    if (mode == Mode::Tuned)
-    {
-        std::ofstream tuning_csv("strojenie-profil.csv");
-        if (!tuning_csv)
-            throw std::runtime_error("Nie mozna zapisac strojenie-profil.csv.");
-        tuning_csv << "algorytm,wierzcholki,block,grid_mult,mediana_solve_ms\n";
-        options.launch = tune_configuration(algorithm, options, tuning_csv);
-    }
-
     auto run = [&]() {
         return mode == Mode::Cpu ? run_cpu(graph, SOURCE_VERTEX, algorithm, options)
                                  : run_cuda(graph, SOURCE_VERTEX, algorithm, mode, options);
@@ -187,24 +176,6 @@ int run_program(int argc, char* argv[])
                                         Algorithm::BellmanFord, Algorithm::Delta};
         const unsigned ALGORITHM_COUNT = 4;
 
-        // Kazda wersja ma wlasne strojenie na niezaleznych grafach.
-        Launch tuned_configurations[ALGORITHM_COUNT];
-        std::ofstream tuning_csv("strojenie.csv");
-        if (!tuning_csv)
-        {
-            throw std::runtime_error("Nie mozna zapisac strojenie.csv.");
-        }
-        tuning_csv << "algorytm,wierzcholki,block,grid_mult,mediana_solve_ms\n";
-
-        if (gpu_available)
-        {
-            for (unsigned index = 0; index < ALGORITHM_COUNT; ++index)
-            {
-                tuned_configurations[index] =
-                    tune_configuration(algorithms[index], options, tuning_csv);
-            }
-        }
-
         std::ofstream summary_csv("wyniki.csv");
         std::ofstream raw_csv("pomiary.csv");
         if (!summary_csv || !raw_csv)
@@ -240,19 +211,14 @@ int run_program(int argc, char* argv[])
                             reference_result.distances, summary_csv, raw_csv);
             print_benchmark(graph, SOURCE_VERTEX, algorithm, Mode::Gpu, options, REPETITIONS,
                             reference_result.distances, summary_csv, raw_csv);
-
-            Options tuned_options = options;
-            tuned_options.launch = tuned_configurations[index];
-            print_benchmark(graph, SOURCE_VERTEX, algorithm, Mode::Tuned, tuned_options,
-                            REPETITIONS, reference_result.distances, summary_csv, raw_csv);
         }
 
-        if (!summary_csv || !raw_csv || !tuning_csv)
+        if (!summary_csv || !raw_csv)
         {
             throw std::runtime_error("Blad zapisu wynikow.");
         }
 
-        std::cout << "\nZapisano wyniki.csv, pomiary.csv oraz strojenie.csv.\n";
+        std::cout << "\nZapisano wyniki.csv oraz pomiary.csv.\n";
         return 0;
     }
     catch (const std::exception& error)

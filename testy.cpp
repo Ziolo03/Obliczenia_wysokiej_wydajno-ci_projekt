@@ -1,4 +1,6 @@
 #include "wspolne.h"
+
+#include <utility>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -88,6 +90,9 @@ void self_test(bool require_cuda)
     }
     competing_edges.push_back({1, 2, 7});
     cases.push_back(make_graph(3, competing_edges, "competing-parallel-edges"));
+    // Ta sama implementacja GPU jest sprawdzana z dwiema konfiguracjami.
+    const std::vector<std::pair<Mode, Launch>> gpu_configurations = {
+        {Mode::Hybrid, {256, 0}}, {Mode::Gpu, {256, 0}}, {Mode::Gpu, {128, 2}}};
     size_t checks = 0;
     for (auto& g : cases)
     {
@@ -123,9 +128,9 @@ void self_test(bool require_cuda)
                 opt.delta = 4;
                 for (Algorithm algorithm : {Algorithm::DijkstraMin, Algorithm::DijkstraRelax})
                 {
-                    for (Mode mode : {Mode::Hybrid, Mode::Gpu, Mode::Tuned})
+                    for (const auto& [mode, launch] : gpu_configurations)
                     {
-                        opt.launch = mode == Mode::Tuned ? Launch{128, 2} : Launch{256, 0};
+                        opt.launch = launch;
                         auto result = run_cuda(g, source, algorithm, mode, opt);
                         verify(expected, result.distances,
                                g.name + "/" + algorithm_name(algorithm) + "/" + mode_name(mode));
@@ -134,9 +139,9 @@ void self_test(bool require_cuda)
                         ++checks;
                     }
                 }
-                for (Mode mode : {Mode::Hybrid, Mode::Gpu, Mode::Tuned})
+                for (const auto& [mode, launch] : gpu_configurations)
                 {
-                    opt.launch = mode == Mode::Tuned ? Launch{128, 2} : Launch{256, 0};
+                    opt.launch = launch;
                     verify(expected,
                            run_cuda(g, source, Algorithm::BellmanFord, mode, opt).distances,
                            g.name);
@@ -164,7 +169,7 @@ void self_test(bool require_cuda)
             for (auto alg : {Algorithm::DijkstraMin, Algorithm::DijkstraRelax,
                              Algorithm::BellmanFord, Algorithm::Delta})
             {
-                verify(reference, run_cuda(g, 0, alg, Mode::Tuned, opt).distances, "multi-block");
+                verify(reference, run_cuda(g, 0, alg, Mode::Gpu, opt).distances, "multi-block");
                 ++checks;
             }
         }
@@ -173,7 +178,7 @@ void self_test(bool require_cuda)
         opt.launch = {128, 1};
         for (auto alg : {Algorithm::DijkstraMin, Algorithm::BellmanFord, Algorithm::Delta})
         {
-            verify(strided_reference, run_cuda(strided, 0, alg, Mode::Tuned, opt).distances,
+            verify(strided_reference, run_cuda(strided, 0, alg, Mode::Gpu, opt).distances,
                    "capped grid-stride traversal");
             ++checks;
         }

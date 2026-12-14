@@ -563,7 +563,7 @@ Result run_cuda(const Graph& graph, Vertex source, Algorithm algorithm, Mode mod
                         LAUNCHED();
                     }
                     // Hybryda potrzebuje minimum do relaksacji na CPU.
-                    // GPU/GPU-tuned wykonuja n iteracji w tym samym strumieniu:
+                    // GPU wykonuje n iteracji w tym samym strumieniu:
                     // minimum -> relaksacja -> kolejne minimum, bez odczytu po kazdej iteracji.
                     // Dla INF kernel relaksacji nic nie robi, takze w grafie niespojnym.
                     if (hybrid_min)

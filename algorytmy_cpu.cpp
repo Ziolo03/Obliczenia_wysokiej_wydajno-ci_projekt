@@ -525,8 +525,6 @@ std::string mode_name(Mode mode)
         return "cpu+gpu";
     case Mode::Gpu:
         return "gpu";
-    case Mode::Tuned:
-        return "gpu-tuned";
     }
     return "unknown";
 }

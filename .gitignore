@@ -10,7 +10,6 @@
 # Lokalne pomiary i logi
 wyniki*.csv
 pomiary*.csv
-strojenie*.csv
 testy.txt
 uruchomienie*.txt
 *.log

@@ -57,8 +57,7 @@ enum class Mode
 {
     Cpu,
     Hybrid,
-    Gpu,
-    Tuned
+    Gpu
 };
 
 struct Launch
@@ -122,7 +121,6 @@ std::string mode_name(Mode);
 bool is_dijkstra(Algorithm algorithm);
 
 // Obsluga pomiarow konsolowych; implementacja w pomiary.cpp.
-Launch tune_configuration(Algorithm algorithm, const Options& options, std::ostream& tuning_csv);
 void print_benchmark(const Graph& graph, Vertex source, Algorithm algorithm, Mode mode,
                      const Options& options, unsigned repetitions,
                      const std::vector<Dist>& reference, std::ostream& summary_csv,

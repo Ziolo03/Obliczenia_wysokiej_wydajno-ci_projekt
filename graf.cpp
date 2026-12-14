@@ -376,7 +376,7 @@ Graph load_graph(const std::string& file, const std::string& topology, unsigned 
     return g;
 }
 
-// Generator uzywany do testow i strojenia, oddzielnie od badanego gr202.
+// Generator grafow syntetycznych uzywany do testow poprawnosci.
 Graph random_graph(Vertex n, unsigned degree, std::uint64_t seed)
 {
     if (!n)
