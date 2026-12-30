@@ -46,6 +46,12 @@ int test()
     std::string reason;
     if (!cuda_available(reason))
         throw std::runtime_error("IN CUDA tests required: " + reason);
+    // Najwieksza legalna waga nie moze zostac pomylona z brakiem krawedzi.
+    const Dist maximum_weight = std::numeric_limits<Weight>::max();
+    const Graph limits = make_graph(3, {{0,1,static_cast<Weight>(maximum_weight)}}, "minima-limits");
+    if (in_minimum_weights(limits) != std::vector<Dist>{INF,maximum_weight,INF} ||
+        in_minimum_outgoing_weights(limits) != std::vector<Dist>{maximum_weight,INF,INF})
+        throw std::runtime_error("Incorrect empty-range or UINT32_MAX edge minimum.");
     std::vector<Graph> graphs;
     graphs.push_back(make_graph(1, {}, "singleton"));
     graphs.push_back(make_graph(5, {}, "isolated"));

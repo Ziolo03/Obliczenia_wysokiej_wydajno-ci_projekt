@@ -8,9 +8,12 @@ std::vector<Dist> in_minimum_weights(const Graph& graph)
     std::vector<Dist> minimum(graph.n, INF);
     for (Vertex v = 0; v < graph.n; ++v)
     {
-        for (Offset edge = graph.inrow[v]; edge < graph.inrow[v + 1]; ++edge)
+        if (graph.inrow[v] != graph.inrow[v + 1])
         {
-            minimum[v] = std::min(minimum[v], static_cast<Dist>(graph.inweight[edge]));
+            // Redukcja wag 32-bitowych; zapis wyniku 64-bitowego tylko raz na wierzcholek.
+            const auto first = graph.inweight.begin() + graph.inrow[v];
+            const auto last = graph.inweight.begin() + graph.inrow[v + 1];
+            minimum[v] = static_cast<Dist>(*std::min_element(first, last));
         }
     }
     return minimum;
@@ -21,9 +24,11 @@ std::vector<Dist> in_minimum_outgoing_weights(const Graph& graph)
     std::vector<Dist> minimum(graph.n, INF);
     for (Vertex u = 0; u < graph.n; ++u)
     {
-        for (Offset edge = graph.row[u]; edge < graph.row[u + 1]; ++edge)
+        if (graph.row[u] != graph.row[u + 1])
         {
-            minimum[u] = std::min(minimum[u], static_cast<Dist>(graph.weight[edge]));
+            const auto first = graph.weight.begin() + graph.row[u];
+            const auto last = graph.weight.begin() + graph.row[u + 1];
+            minimum[u] = static_cast<Dist>(*std::min_element(first, last));
         }
     }
     return minimum;
