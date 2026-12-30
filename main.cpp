@@ -23,6 +23,77 @@ const double CPU_SHARE = 0.20;                 // Czesc pracy CPU w hybrydzie Be
 const std::string GRAPH_TOPOLOGY = "complete"; // "complete" albo "knn".
 const unsigned NEIGHBOURS = 8;                 // Uzywane tylko dla "knn".
 
+Algorithm parse_algorithm(const std::string& name)
+{
+    if (name == "dijkstra-min")
+        return Algorithm::DijkstraMin;
+    if (name == "dijkstra-relax")
+        return Algorithm::DijkstraRelax;
+    if (name == "dijkstra-both")
+        return Algorithm::DijkstraBoth;
+    if (name == "bellman-ford")
+        return Algorithm::BellmanFord;
+    if (name == "delta")
+        return Algorithm::Delta;
+    throw std::runtime_error("Nieznany algorytm: " + name);
+}
+
+// CPU wymaga wielu wykonan: pojedynczy przebieg jest zbyt krotki
+// dla profilera probkujacego. Nie zmieniamy samego algorytmu.
+int run_cpu_profile(int argc, char* argv[])
+{
+    if (argc < 3 || argc > 5)
+        throw std::runtime_error(
+            "Uzycie: program.exe profil-cpu <algorytm> [plik.tsp [sekundy:1-60]]");
+
+    Algorithm algorithm = parse_algorithm(argv[2]);
+    unsigned seconds = 10;
+    if (argc == 5)
+    {
+        std::string argument = argv[4];
+        unsigned value = 0;
+        if (argument.empty() || argument.size() > 2)
+            throw std::runtime_error("Czas profilowania musi wynosic 1-60 sekund.");
+        for (char digit : argument)
+        {
+            if (digit < '0' || digit > '9')
+                throw std::runtime_error("Czas profilowania musi wynosic 1-60 sekund.");
+            value = value * 10 + static_cast<unsigned>(digit - '0');
+        }
+        if (value < 1 || value > 60)
+            throw std::runtime_error("Czas profilowania musi wynosic 1-60 sekund.");
+        seconds = value;
+    }
+
+    Graph graph = load_graph(argc >= 4 ? argv[3] : "gr666.tsp", GRAPH_TOPOLOGY, NEIGHBOURS);
+    Options options;
+    options.delta = DELTA;
+    options.cpu_threads = CPU_THREADS;
+    Result reference = dijkstra_cpu_heap(graph, SOURCE_VERTEX, options);
+    Result warmup = run_cpu(graph, SOURCE_VERTEX, algorithm, options);
+    verify(reference.distances, warmup.distances, "Rozgrzewka CPU");
+
+    std::cout << "Profil CPU: " << algorithm_name(algorithm) << ", n=" << graph.n
+              << ", watki=" << warmup.cpu_threads_used << ", czas pracy >= " << seconds
+              << " s\n";
+    // uProf probkuje caly proces, takze przygotowanie i kontrole wynikow.
+    // Raport funkcji pozwala odroznic te koszty od badanego algorytmu.
+    std::cout << "Profilowanie calego procesu: bez --start-paused.\n" << std::flush;
+    unsigned long long runs = 0;
+    double work_ms = 0;
+    while (work_ms < seconds * 1000.0)
+    {
+        auto start = Clock::now();
+        Result result = run_cpu(graph, SOURCE_VERTEX, algorithm, options);
+        work_ms += elapsed(start, Clock::now());
+        verify(reference.distances, result.distances, "Profil CPU");
+        ++runs;
+    }
+    std::cout << "Wyniki poprawne: " << runs << " wykonan, praca CPU " << work_ms
+              << " ms. To material do probkowania, a nie benchmark czasu.\n";
+    return 0;
+}
+
 // Jedno wykonanie do Nsight. Rozgrzewka i kontrola poprawnosci
 // sa poza zakresem cudaProfilerStart/cudaProfilerStop.
 int run_profile(int argc, char* argv[])
@@ -34,20 +105,7 @@ int run_profile(int argc, char* argv[])
             "<cpu|cpu+gpu|gpu> [plik.tsp [rozmiar_bloku]]");
     }
 
-    Algorithm algorithm;
-    const std::string selected_algorithm = argv[2];
-    if (selected_algorithm == "dijkstra-min")
-        algorithm = Algorithm::DijkstraMin;
-    else if (selected_algorithm == "dijkstra-relax")
-        algorithm = Algorithm::DijkstraRelax;
-    else if (selected_algorithm == "dijkstra-both")
-        algorithm = Algorithm::DijkstraBoth;
-    else if (selected_algorithm == "bellman-ford")
-        algorithm = Algorithm::BellmanFord;
-    else if (selected_algorithm == "delta")
-        algorithm = Algorithm::Delta;
-    else
-        throw std::runtime_error("Nieznany algorytm: " + selected_algorithm);
+    Algorithm algorithm = parse_algorithm(argv[2]);
 
     Mode mode;
     const std::string selected_mode = argv[3];
@@ -115,6 +173,8 @@ int run_program(int argc, char* argv[])
 {
     try
     {
+        if (argc >= 2 && std::string(argv[1]) == "profil-cpu")
+            return run_cpu_profile(argc, argv);
         if (argc >= 2 && std::string(argv[1]) == "profil")
         {
             return run_profile(argc, argv);
@@ -253,7 +313,8 @@ int main(int argc, char* argv[])
 {
     int exit_code = run_program(argc, argv);
     // Profiler zarzadza procesem; nie czekamy w nim na nacisniecie Enter.
-    if (!(argc >= 2 && std::string(argv[1]) == "profil"))
+    if (!(argc >= 2 && (std::string(argv[1]) == "profil" ||
+                       std::string(argv[1]) == "profil-cpu")))
     {
         wait_before_closing_console();
     }
