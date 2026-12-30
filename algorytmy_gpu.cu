@@ -1164,10 +1164,10 @@ Result run_cuda(const Graph& graph, Vertex source, Algorithm algorithm, Mode mod
     return result;
 }
 InResult dijkstra_in_cuda(const Graph& graph, Vertex source, Mode mode,
-                          bool diagnostic, bool single_block)
+                          bool diagnostic, bool single_block, bool use_out)
 {
     if (source >= graph.n || (mode != Mode::Hybrid && mode != Mode::Gpu) ||
-        (single_block && mode != Mode::Gpu))
+        (single_block && mode != Mode::Gpu) || (use_out && mode != Mode::Hybrid))
         throw std::runtime_error("Invalid IN source or mode.");
     CUDA(cudaSetDevice(0));
     cudaDeviceProp properties{};
@@ -1176,6 +1176,8 @@ InResult dijkstra_in_cuda(const Graph& graph, Vertex source, Mode mode,
     InResult result;
     {
         const auto minimum_incoming = in_minimum_weights(graph);
+        const auto minimum_outgoing = use_out ? in_minimum_outgoing_weights(graph)
+                                             : std::vector<Dist>{};
         result.preprocessing_ms = elapsed(start, Clock::now());
         DeviceCsr csr(graph.row, graph.col, graph.weight);
         Buffer<Dist> distances(graph.n);
@@ -1242,10 +1244,20 @@ InResult dijkstra_in_cuda(const Graph& graph, Vertex source, Mode mode,
                 if (mode == Mode::Hybrid)
                 {
                     Dist m = INF;
+                    Dist outgoing_bound = INF;
                     for (Vertex v = 0; v < graph.n; ++v)
                     {
                         if (!cpu_settled[v])
+                        {
                             m = std::min(m, cpu_distances[v]);
+                            // OUT: najmniejszy koszt wyjscia z dowolnego wezla frontu.
+                            if (use_out && cpu_distances[v] < INF && minimum_outgoing[v] < INF)
+                            {
+                                const Dist bound = cpu_distances[v] > INF - minimum_outgoing[v]
+                                                       ? INF : cpu_distances[v] + minimum_outgoing[v];
+                                outgoing_bound = std::min(outgoing_bound, bound);
+                            }
+                        }
                     }
                     if (m == INF)
                         break;
@@ -1253,7 +1265,8 @@ InResult dijkstra_in_cuda(const Graph& graph, Vertex source, Mode mode,
                     for (Vertex v = 0; v < graph.n; ++v)
                     {
                         if (!cpu_settled[v] && cpu_distances[v] < INF &&
-                            cpu_distances[v] - m <= minimum_incoming[v])
+                            (cpu_distances[v] - m <= minimum_incoming[v] ||
+                             (use_out && cpu_distances[v] <= outgoing_bound)))
                         {
                             cpu_settled[v] = 1;
                             cpu_selected.push_back(Key{cpu_distances[v], v});

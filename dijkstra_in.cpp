@@ -16,7 +16,20 @@ std::vector<Dist> in_minimum_weights(const Graph& graph)
     return minimum;
 }
 
-InResult dijkstra_in_cpu(const Graph& graph, Vertex source, bool diagnostic)
+std::vector<Dist> in_minimum_outgoing_weights(const Graph& graph)
+{
+    std::vector<Dist> minimum(graph.n, INF);
+    for (Vertex u = 0; u < graph.n; ++u)
+    {
+        for (Offset edge = graph.row[u]; edge < graph.row[u + 1]; ++edge)
+        {
+            minimum[u] = std::min(minimum[u], static_cast<Dist>(graph.weight[edge]));
+        }
+    }
+    return minimum;
+}
+
+InResult dijkstra_in_cpu(const Graph& graph, Vertex source, bool diagnostic, bool use_out)
 {
     if (source >= graph.n)
         throw std::runtime_error("IN: source outside graph.");
@@ -24,6 +37,8 @@ InResult dijkstra_in_cpu(const Graph& graph, Vertex source, bool diagnostic)
     InResult result;
     {
         const auto minimum_incoming = in_minimum_weights(graph);
+        const auto minimum_outgoing = use_out ? in_minimum_outgoing_weights(graph)
+                                             : std::vector<Dist>{};
         result.preprocessing_ms = elapsed(start, Clock::now());
         auto& distances = result.timing.distances;
         distances.assign(graph.n, INF);
@@ -38,10 +53,19 @@ InResult dijkstra_in_cpu(const Graph& graph, Vertex source, bool diagnostic)
         while (true)
         {
             Dist minimum = INF;
+            Dist outgoing_bound = INF;
             for (Vertex v = 0; v < graph.n; ++v)
             {
                 if (!settled[v])
+                {
                     minimum = std::min(minimum, distances[v]);
+                    if (use_out && distances[v] < INF && minimum_outgoing[v] < INF)
+                    {
+                        const Dist bound = distances[v] > INF - minimum_outgoing[v]
+                                               ? INF : distances[v] + minimum_outgoing[v];
+                        outgoing_bound = std::min(outgoing_bound, bound);
+                    }
+                }
             }
             if (minimum == INF)
                 break;
@@ -50,7 +74,8 @@ InResult dijkstra_in_cpu(const Graph& graph, Vertex source, bool diagnostic)
             {
                 // d[v] >= minimum: odejmowanie unika przepelnienia m + minIncoming.
                 if (!settled[v] && distances[v] < INF &&
-                    distances[v] - minimum <= minimum_incoming[v])
+                    (distances[v] - minimum <= minimum_incoming[v] ||
+                     (use_out && distances[v] <= outgoing_bound)))
                 {
                     settled[v] = 1;
                     selected.push_back(v);

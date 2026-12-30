@@ -14,8 +14,12 @@ InResult run(const Graph& graph, Vertex source, const std::string& variant, bool
 {
     if (variant == "in-cpu")
         return dijkstra_in_cpu(graph, source, diagnostic);
+    if (variant == "inout-cpu")
+        return dijkstra_in_cpu(graph, source, diagnostic, true);
     if (variant == "in-hybrid")
         return dijkstra_in_cuda(graph, source, Mode::Hybrid, diagnostic);
+    if (variant == "inout-hybrid")
+        return dijkstra_in_cuda(graph, source, Mode::Hybrid, diagnostic, false, true);
     if (variant == "in-gpu")
         return dijkstra_in_cuda(graph, source, Mode::Gpu, diagnostic);
     if (variant == "in-gpu-1block")
@@ -48,6 +52,9 @@ int test()
     graphs.push_back(make_graph(6, {{0,1,7},{0,1,2},{1,2,4},{0,2,6},{2,2,1},{3,4,1}}, "parallel-ties-disconnected"));
     graphs.push_back(make_graph(4, {{0,1,4000000000U},{1,2,4000000000U},{2,3,4000000000U}}, "distance-64bit"));
     graphs.push_back(make_graph(6, {{0,1,100},{0,2,105},{0,3,109},{1,2,10},{2,3,10},{3,4,2}}, "safe-IN-group"));
+    // W fazie 2 wezel 2 spelnia tylko OUT, a wezel 5 tylko IN.
+    graphs.push_back(make_graph(6, {{0,1,10},{0,2,12},{0,5,30},{1,3,10},{2,3,20},{4,2,1}},
+                               "in-only-and-out-only"));
     std::vector<Edge> chain;
     for (Vertex v = 0; v < 39; ++v)
         chain.push_back({v, v+1, 1});
@@ -100,6 +107,25 @@ int test()
                     throw std::runtime_error("IN settled count differs from reachability.");
                 ++comparisons;
                 // Sprawdzamy takze sciezke bez diagnostycznego zapisu grup.
+                verify(matrix[source], run(graph, source, variant, false).timing.distances, variant);
+                ++comparisons;
+            }
+            const auto inout_cpu = dijkstra_in_cpu(graph, source, true, true);
+            if (graph.name == "in-only-and-out-only" && source == 0 &&
+                (cpu.groups != std::vector<Vertex>{1,2,2} ||
+                 inout_cpu.groups != std::vector<Vertex>{1,3,1}))
+                throw std::runtime_error("Expected union of IN-only and OUT-only vertices.");
+            for (const std::string variant : {"inout-cpu", "inout-hybrid"})
+            {
+                auto result = run(graph, source, variant, true);
+                verify(matrix[source], result.timing.distances, graph.name+"/"+variant);
+                if (result.groups != inout_cpu.groups || result.groups.size() != result.timing.rounds)
+                    throw std::runtime_error("IN OR OUT phase groups differ: " + variant);
+                const size_t reachable = std::count_if(matrix[source].begin(), matrix[source].end(),
+                                                       [](Dist distance) { return distance < INF; });
+                if (std::accumulate(result.groups.begin(), result.groups.end(), size_t{0}) != reachable)
+                    throw std::runtime_error("IN OR OUT settled count differs from reachability.");
+                ++comparisons;
                 verify(matrix[source], run(graph, source, variant, false).timing.distances, variant);
                 ++comparisons;
             }
