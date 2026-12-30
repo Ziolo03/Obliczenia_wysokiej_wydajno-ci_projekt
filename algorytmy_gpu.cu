@@ -87,23 +87,37 @@ struct Event
     }
 };
 
-// Te same listy sasiedztwa CSR skopiowane do pamieci karty.
+// Jeden kierunek list sasiedztwa CSR skopiowany do pamieci karty.
+struct DeviceCsr
+{
+    Buffer<Offset> row;
+    Buffer<Vertex> col;
+    Buffer<Weight> w;
+
+    DeviceCsr(const std::vector<Offset>& offsets, const std::vector<Vertex>& vertices,
+              const std::vector<Weight>& weights)
+        : row(offsets.size()), col(vertices.size()), w(weights.size())
+    {
+        row.upload(offsets.data());
+        col.upload(vertices.data());
+        w.upload(weights.data());
+    }
+};
+
 struct DeviceGraph
 {
-    Buffer<Offset> row, inrow;
-    Buffer<Vertex> col, incol;
-    Buffer<Weight> w, inw;
+    std::optional<DeviceCsr> outgoing, incoming;
 
-    explicit DeviceGraph(const Graph& g)
-        : row(g.row.size()), inrow(g.inrow.size()), col(g.col.size()), incol(g.incol.size()),
-          w(g.weight.size()), inw(g.inweight.size())
+    explicit DeviceGraph(const Graph& g, bool copy_outgoing = true, bool copy_incoming = true)
     {
-        row.upload(g.row.data());
-        inrow.upload(g.inrow.data());
-        col.upload(g.col.data());
-        incol.upload(g.incol.data());
-        w.upload(g.weight.data());
-        inw.upload(g.inweight.data());
+        if (copy_outgoing)
+        {
+            outgoing.emplace(g.row, g.col, g.weight);
+        }
+        if (copy_incoming)
+        {
+            incoming.emplace(g.inrow, g.incol, g.inweight);
+        }
     }
 };
 
@@ -543,7 +557,8 @@ Result dijkstra_both_hybrid(const Graph& graph, Vertex source, const Options& op
                 cpu_visited[chosen.vertex] = 1;
             selected.upload(&chosen);
             dijkstra_hybrid_step<<<1, options.launch.block>>>(
-                device_graph.row.p, device_graph.col.p, device_graph.w.p, distances.p,
+                device_graph.outgoing->row.p, device_graph.outgoing->col.p,
+                device_graph.outgoing->w.p, distances.p,
                 visited.p, split, graph.n, selected.p, relaxation_count.p, options.stats);
             LAUNCHED();
             cpu_min = {INF, 0xffffffffU};
@@ -699,7 +714,11 @@ Result run_cuda(const Graph& graph, Vertex source, Algorithm algorithm, Mode mod
         std::optional<DeviceGraph> device_graph;
         if (!hybrid_min)
         {
-            device_graph.emplace(graph);
+            // Hybrydy relax/delta czytaja tylko krawedzie wychodzace,
+            // a Bellman-Ford (pull) tylko wchodzace. Pozostale tryby bez zmian.
+            const bool copy_outgoing = !(hybrid && algorithm == Algorithm::BellmanFord);
+            const bool copy_incoming = !(hybrid_relax || (hybrid && algorithm == Algorithm::Delta));
+            device_graph.emplace(graph, copy_outgoing, copy_incoming);
         }
         int grid_blocks = algorithm == Algorithm::DijkstraBoth
                               ? 1 : grid_size(graph.n, options.launch, device_properties),
@@ -732,7 +751,8 @@ Result run_cuda(const Graph& graph, Vertex source, Algorithm algorithm, Mode mod
         if (algorithm == Algorithm::DijkstraBoth)
         {
             dijkstra_both_persistent<<<1, threads_per_block>>>(
-                device_graph->row.p, device_graph->col.p, device_graph->w.p, distances.p,
+                device_graph->outgoing->row.p, device_graph->outgoing->col.p,
+                device_graph->outgoing->w.p, distances.p,
                 device_visited.p, graph.n, relaxation_count.p, options.stats);
             LAUNCHED();
         }
@@ -812,14 +832,16 @@ Result run_cuda(const Graph& graph, Vertex source, Algorithm algorithm, Mode mod
                     {
                         // WERSJA 1 GPU: relaksacja jest celowo SEKWENCYJNA na GPU.
                         dijkstra_relax_serial<<<1, 1>>>(
-                            device_graph->row.p, device_graph->col.p, device_graph->w.p, distances.p,
+                            device_graph->outgoing->row.p, device_graph->outgoing->col.p,
+                            device_graph->outgoing->w.p, distances.p,
                             selected_minimum.p, relaxation_count.p, options.stats);
                     }
                     else
                     {
                         // Dijkstra-relax i Dijkstra-both relaksuja krawedzie ROWNOLEGLE.
                         dijkstra_relax<<<grid_blocks, threads_per_block>>>(
-                            device_graph->row.p, device_graph->col.p, device_graph->w.p, distances.p,
+                            device_graph->outgoing->row.p, device_graph->outgoing->col.p,
+                            device_graph->outgoing->w.p, distances.p,
                             selected_minimum.p, relaxation_count.p, options.stats);
                     }
                     LAUNCHED();
@@ -845,7 +867,8 @@ Result run_cuda(const Graph& graph, Vertex source, Algorithm algorithm, Mode mod
                 changed_flag.zero();
                 ++result.rounds;
                 bellman_pull<<<grid_blocks, threads_per_block>>>(
-                    device_graph->inrow.p, device_graph->incol.p, device_graph->inw.p, distances.p,
+                    device_graph->incoming->row.p, device_graph->incoming->col.p,
+                    device_graph->incoming->w.p, distances.p,
                     next_distances.p, split, graph.n, changed_flag.p, relaxation_count.p,
                     options.stats);
                 LAUNCHED();
@@ -918,7 +941,8 @@ Result run_cuda(const Graph& graph, Vertex source, Algorithm algorithm, Mode mod
                     CUDA(cudaMemcpy(next_distances.p, distances.p, graph.n * sizeof(Dist),
                                     cudaMemcpyDeviceToDevice));
                     delta_relax<<<grid_blocks, threads_per_block>>>(
-                        device_graph->row.p, device_graph->col.p, device_graph->w.p, distances.p,
+                        device_graph->outgoing->row.p, device_graph->outgoing->col.p,
+                        device_graph->outgoing->w.p, distances.p,
                         next_distances.p, active.p, graph.n, options.delta, light,
                         relaxation_count.p, options.stats);
                     LAUNCHED();
@@ -988,7 +1012,8 @@ Result run_cuda(const Graph& graph, Vertex source, Algorithm algorithm, Mode mod
                     CUDA(cudaMemcpy(next_distances.p, distances.p, graph.n * sizeof(Dist),
                                     cudaMemcpyDeviceToDevice));
                     delta_relax<<<grid_blocks, threads_per_block>>>(
-                        device_graph->row.p, device_graph->col.p, device_graph->w.p, distances.p,
+                        device_graph->outgoing->row.p, device_graph->outgoing->col.p,
+                        device_graph->outgoing->w.p, distances.p,
                         next_distances.p, active.p, graph.n, options.delta, true,
                         relaxation_count.p, options.stats);
                     LAUNCHED();
@@ -999,7 +1024,8 @@ Result run_cuda(const Graph& graph, Vertex source, Algorithm algorithm, Mode mod
                 CUDA(cudaMemcpy(next_distances.p, distances.p, graph.n * sizeof(Dist),
                                 cudaMemcpyDeviceToDevice));
                 delta_relax<<<grid_blocks, threads_per_block>>>(
-                    device_graph->row.p, device_graph->col.p, device_graph->w.p, distances.p,
+                    device_graph->outgoing->row.p, device_graph->outgoing->col.p,
+                    device_graph->outgoing->w.p, distances.p,
                     next_distances.p, members.p, graph.n, options.delta, false, relaxation_count.p,
                     options.stats);
                 LAUNCHED();
