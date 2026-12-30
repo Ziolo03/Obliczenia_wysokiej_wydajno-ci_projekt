@@ -1,0 +1,147 @@
+--- przed/algorytmy_gpu.cu
++++ po/algorytmy_gpu.cu
+@@ -71,6 +71,55 @@
+             CUDA(cudaMemset(p, 0, n * sizeof(T)));
+         }
+     }
++};
++
++// Staly bufor CPU przypiety do RAM: CUDA moze kopiowac go asynchronicznie.
++template <class T> struct PinnedBuffer
++{
++    T* p = nullptr;
++
++    explicit PinnedBuffer(size_t size)
++    {
++        CUDA(cudaMallocHost(reinterpret_cast<void**>(&p), std::max<size_t>(1, size) * sizeof(T)));
++    }
++
++    ~PinnedBuffer()
++    {
++        if (p)
++            cudaFreeHost(p);
++    }
++
++    PinnedBuffer(const PinnedBuffer&) = delete;
++    PinnedBuffer& operator=(const PinnedBuffer&) = delete;
++};
++
++// Deklarujemy po buforach: przy wyjatku najpierw czeka na prace w toku,
++// a dopiero pozniej destruktory zwalniaja pamiec uzywana przez kopiowanie.
++struct PhaseStream
++{
++    cudaStream_t s = nullptr;
++    bool pending = false;
++
++    PhaseStream()
++    {
++        CUDA(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking));
++    }
++
++    void synchronize()
++    {
++        CUDA(cudaStreamSynchronize(s));
++        pending = false;
++    }
++
++    ~PhaseStream()
++    {
++        if (pending)
++            cudaStreamSynchronize(s);
++        cudaStreamDestroy(s);
++    }
++
++    PhaseStream(const PhaseStream&) = delete;
++    PhaseStream& operator=(const PhaseStream&) = delete;
+ };
+ 
+ struct Event
+@@ -1185,17 +1234,20 @@
+         std::optional<Buffer<Dist>> incoming;
+         std::optional<Buffer<Key>> partial, minimum;
+         std::optional<Buffer<Vertex>> count, group_sizes;
+-        std::vector<Dist> cpu_distances;
++        std::optional<PinnedBuffer<Dist>> cpu_distances;
+         std::vector<unsigned char> cpu_settled;
+-        std::vector<Key> cpu_selected;
++        std::optional<PinnedBuffer<Key>> cpu_selected;
++        std::optional<PhaseStream> phase_stream;
+         const int threads = 256;
+         const int grid = grid_size(graph.n, Launch{}, properties);
+         if (mode == Mode::Hybrid)
+         {
+-            cpu_distances.assign(graph.n, INF);
+-            cpu_distances[source] = 0;
++            cpu_distances.emplace(graph.n);
++            std::fill_n(cpu_distances->p, graph.n, INF);
++            cpu_distances->p[source] = 0;
+             cpu_settled.assign(graph.n, 0);
+-            cpu_selected.reserve(graph.n);
++            cpu_selected.emplace(graph.n);
++            phase_stream.emplace();
+         }
+         else
+         {
+@@ -1216,7 +1268,11 @@
+         CUDA(cudaDeviceSynchronize());
+         const auto setup_end = Clock::now();
+         result.timing.setup_ms = elapsed(start, setup_end);
+-        in_initialize<<<grid, threads>>>(distances.p, settled ? settled->p : nullptr, graph.n, source);
++        const cudaStream_t stream = phase_stream ? phase_stream->s : nullptr;
++        if (phase_stream)
++            phase_stream->pending = true;
++        in_initialize<<<grid, threads, 0, stream>>>(distances.p, settled ? settled->p : nullptr,
++                                                   graph.n, source);
+         LAUNCHED();
+         if (single_block)
+         {
+@@ -1245,23 +1301,22 @@
+                     for (Vertex v = 0; v < graph.n; ++v)
+                     {
+                         if (!cpu_settled[v])
+-                            m = std::min(m, cpu_distances[v]);
++                            m = std::min(m, cpu_distances->p[v]);
+                     }
+                     if (m == INF)
+                         break;
+-                    cpu_selected.clear();
+                     for (Vertex v = 0; v < graph.n; ++v)
+                     {
+-                        if (!cpu_settled[v] && cpu_distances[v] < INF &&
+-                            cpu_distances[v] - m <= minimum_incoming[v])
++                        if (!cpu_settled[v] && cpu_distances->p[v] < INF &&
++                            cpu_distances->p[v] - m <= minimum_incoming[v])
+                         {
+                             cpu_settled[v] = 1;
+-                            cpu_selected.push_back(Key{cpu_distances[v], v});
++                            cpu_selected->p[group_size++] = Key{cpu_distances->p[v], v};
+                         }
+                     }
+-                    group_size = static_cast<Vertex>(cpu_selected.size());
+-                    CUDA(cudaMemcpy(selected.p, cpu_selected.data(), group_size * sizeof(Key),
+-                                    cudaMemcpyHostToDevice));
++                    phase_stream->pending = true;
++                    CUDA(cudaMemcpyAsync(selected.p, cpu_selected->p, group_size * sizeof(Key),
++                                         cudaMemcpyHostToDevice, stream));
+                 }
+                 else
+                 {
+@@ -1276,11 +1331,16 @@
+                 }
+                 // Taka sama siatka w obu trybach, bez strojenia pod karte.
+                 // Kazdy blok obsluguje kolejne wierzcholki wybranej grupy.
+-                in_relax_group<<<grid, threads>>>(csr.row.p, csr.col.p, csr.w.p, distances.p,
++                in_relax_group<<<grid, threads, 0, stream>>>(csr.row.p, csr.col.p, csr.w.p, distances.p,
+                     selected.p, count ? count->p : nullptr, group_size);
+                 LAUNCHED();
+                 if (mode == Mode::Hybrid)
+-                    distances.download(cpu_distances.data());
++                {
++                    CUDA(cudaMemcpyAsync(cpu_distances->p, distances.p, graph.n * sizeof(Dist),
++                                         cudaMemcpyDeviceToHost, stream));
++                    // CPU czyta odleglosci dopiero po wyslaniu grupy, relaksacji i odbiorze.
++                    phase_stream->synchronize();
++                }
+                 else
+                 {
+                     // CPU sprawdza tylko zakonczenie; nie wyznacza minimum ani grupy.
