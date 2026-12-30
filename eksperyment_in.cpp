@@ -20,6 +20,11 @@ InResult run(const Graph& graph, Vertex source, const std::string& variant, bool
         return dijkstra_in_cuda(graph, source, Mode::Hybrid, diagnostic);
     if (variant == "inout-hybrid")
         return dijkstra_in_cuda(graph, source, Mode::Hybrid, diagnostic, false, true);
+    if (variant == "in-dense-hybrid" || variant == "inout-dense-hybrid")
+    {
+        const bool use_out = variant == "inout-dense-hybrid";
+        return dijkstra_in_cuda(graph, source, Mode::Hybrid, diagnostic, false, use_out, true);
+    }
     if (variant == "in-gpu")
         return dijkstra_in_cuda(graph, source, Mode::Gpu, diagnostic);
     if (variant == "in-gpu-1block")
@@ -80,6 +85,26 @@ int test()
                 }
         graphs.push_back(make_graph(n, edges, "random-IN-"+std::to_string(index)));
     }
+    std::mt19937 dense_random(81457);
+    for (Vertex n : {2U,3U,8U,17U})
+    {
+        std::vector<Edge> edges;
+        for (Vertex u = 0; u < n; ++u)
+            for (Vertex v = 0; v < n; ++v)
+                if (u != v)
+                    edges.push_back({u,v,1+dense_random()%100000});
+        graphs.push_back(make_graph(n, edges, "complete-test-"+std::to_string(n)));
+    }
+    graphs.push_back(make_graph(2, {{0,1,std::numeric_limits<Weight>::max()},{1,0,17}},
+                               "complete-max-weight"));
+    std::vector<Edge> unordered;
+    for (Vertex u = 0; u < 5; ++u)
+        for (int v = 4; v >= 0; --v)
+            if (u != static_cast<Vertex>(v))
+                unordered.push_back({u,static_cast<Vertex>(v),1+dense_random()%103});
+    graphs.push_back(make_graph(5, unordered, "unordered-complete"));
+    graphs.push_back(make_graph(3, {{0,1,7},{0,1,3},{1,0,9},{1,2,2},{2,0,8},{2,1,4}},
+                               "duplicate-instead-of-full"));
     size_t comparisons = 0;
     for (const auto& graph : graphs)
         for (Vertex source : std::vector<Vertex>{0, graph.n-1})
@@ -117,6 +142,24 @@ int test()
                 ++comparisons;
             }
             const auto inout_cpu = dijkstra_in_cpu(graph, source, true, true);
+            for (const std::string variant : {"in-dense-hybrid", "inout-dense-hybrid"})
+            {
+                const bool use_out = variant == "inout-dense-hybrid";
+                const auto& groups = use_out ? inout_cpu.groups : cpu.groups;
+                const bool expected_dense = has_complete_ordered_csr(graph);
+                if (graph.name.rfind("complete-", 0) == 0 && !expected_dense)
+                    throw std::runtime_error("Complete ordered graph was not recognized.");
+                if ((graph.name == "unordered-complete" || graph.name == "duplicate-instead-of-full") && expected_dense)
+                    throw std::runtime_error("Invalid complete layout was accepted.");
+                auto result = run(graph, source, variant, true);
+                verify(matrix[source], result.timing.distances, graph.name+"/"+variant);
+                if (result.dense_used != expected_dense || result.groups != groups ||
+                    result.groups.size() != result.timing.rounds)
+                    throw std::runtime_error("Dense backend or groups differ: " + variant);
+                ++comparisons;
+                verify(matrix[source], run(graph, source, variant, false).timing.distances, variant);
+                ++comparisons;
+            }
             if (graph.name == "in-only-and-out-only" && source == 0 &&
                 (cpu.groups != std::vector<Vertex>{1,2,2} ||
                  inout_cpu.groups != std::vector<Vertex>{1,3,1}))
@@ -167,7 +210,9 @@ int run_in_experiment(int argc, char* argv[])
               << " arcs=" << graph.m() << " total_ms=" << measured.timing.total_ms
               << " solve_ms=" << measured.timing.solve_ms
               << " preprocessing_ms=" << measured.preprocessing_ms
-              << " phases=" << measured.timing.rounds << " correct=true\n";
+              << " phases=" << measured.timing.rounds << " correct=true"
+              << " dense_used=" << measured.dense_used
+              << " validation_ms=" << measured.validation_ms << '\n';
     if (diagnostic)
     {
         std::ofstream output("grupy_"+chosen+".csv");

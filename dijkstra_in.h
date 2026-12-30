@@ -10,14 +10,17 @@ struct InResult
     Result timing;
     std::vector<Vertex> groups;
     double preprocessing_ms = 0;
+    double validation_ms = 0;
+    bool dense_used = false;
 };
 
 std::vector<Dist> in_minimum_weights(const Graph& graph);
 std::vector<Dist> in_minimum_outgoing_weights(const Graph& graph);
+bool has_complete_ordered_csr(const Graph& graph);
 InResult dijkstra_in_cpu(const Graph& graph, Vertex source, bool diagnostic = false,
                          bool use_out = false);
 InResult dijkstra_in_cuda(const Graph& graph, Vertex source, Mode mode,
                           bool diagnostic = false, bool single_block = false,
-                          bool use_out = false);
+                          bool use_out = false, bool dense_requested = false);
 int run_in_experiment(int argc, char* argv[]);
 } // namespace sssp

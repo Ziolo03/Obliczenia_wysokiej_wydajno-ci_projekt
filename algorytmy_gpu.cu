@@ -532,6 +532,29 @@ __global__ void in_relax_group(const Offset* row, const Vertex* col, const Weigh
     }
 }
 
+// Pelny uporzadkowany graf: jeden watek jest wlascicielem odleglosci celu.
+// Czyta migawke grupy, wiec nie czyta odleglosci zmienianych przez inne watki.
+__global__ void in_relax_complete(const Weight* weight, Dist* distances,
+                                  const Key* selected, Vertex count, Vertex n)
+{
+    for (Offset v = blockIdx.x * static_cast<Offset>(blockDim.x) + threadIdx.x;
+         v < n; v += static_cast<Offset>(gridDim.x) * blockDim.x)
+    {
+        Dist best = distances[v];
+        for (Vertex index = 0; index < count; ++index)
+        {
+            const Key key = selected[index];
+            if (key.vertex != v)
+            {
+                const Offset edge = static_cast<Offset>(key.vertex) * (n - 1) + v -
+                                    (v > key.vertex ? 1 : 0);
+                best = min(best, plus(key.value, weight[edge]));
+            }
+        }
+        distances[v] = best;
+    }
+}
+
 // Kontrola dodatkowa: caly IN w jednym bloku, bez powrotow po kazdej fazie.
 // Bariera bloku jest poprawna, ale ogranicza ten wariant do jednego SM.
 __global__ void in_persistent(const Offset* row, const Vertex* col, const Weight* weight,
@@ -1164,10 +1187,11 @@ Result run_cuda(const Graph& graph, Vertex source, Algorithm algorithm, Mode mod
     return result;
 }
 InResult dijkstra_in_cuda(const Graph& graph, Vertex source, Mode mode,
-                          bool diagnostic, bool single_block, bool use_out)
+                          bool diagnostic, bool single_block, bool use_out, bool dense_requested)
 {
     if (source >= graph.n || (mode != Mode::Hybrid && mode != Mode::Gpu) ||
-        (single_block && mode != Mode::Gpu) || (use_out && mode != Mode::Hybrid))
+        (single_block && mode != Mode::Gpu) || (use_out && mode != Mode::Hybrid) ||
+        (dense_requested && mode != Mode::Hybrid))
         throw std::runtime_error("Invalid IN source or mode.");
     CUDA(cudaSetDevice(0));
     cudaDeviceProp properties{};
@@ -1175,11 +1199,27 @@ InResult dijkstra_in_cuda(const Graph& graph, Vertex source, Mode mode,
     const auto start = Clock::now();
     InResult result;
     {
+        bool dense = false;
+        if (dense_requested)
+        {
+            const auto validation_start = Clock::now();
+            dense = has_complete_ordered_csr(graph);
+            result.validation_ms = elapsed(validation_start, Clock::now());
+            result.dense_used = dense;
+        }
         const auto minimum_incoming = in_minimum_weights(graph);
         const auto minimum_outgoing = use_out ? in_minimum_outgoing_weights(graph)
                                              : std::vector<Dist>{};
         result.preprocessing_ms = elapsed(start, Clock::now());
-        DeviceCsr csr(graph.row, graph.col, graph.weight);
+        std::optional<DeviceCsr> csr;
+        std::optional<Buffer<Weight>> dense_weights;
+        if (dense)
+        {
+            dense_weights.emplace(graph.weight.size());
+            dense_weights->upload(graph.weight.data());
+        }
+        else
+            csr.emplace(graph.row, graph.col, graph.weight);
         Buffer<Dist> distances(graph.n);
         Buffer<Key> selected(graph.n);
         result.timing.distances.resize(graph.n);
@@ -1222,7 +1262,7 @@ InResult dijkstra_in_cuda(const Graph& graph, Vertex source, Mode mode,
         LAUNCHED();
         if (single_block)
         {
-            in_persistent<<<1, threads>>>(csr.row.p, csr.col.p, csr.w.p, distances.p,
+            in_persistent<<<1, threads>>>(csr->row.p, csr->col.p, csr->w.p, distances.p,
                 settled->p, incoming->p, selected.p, graph.n, count->p,
                 group_sizes ? group_sizes->p : nullptr);
             LAUNCHED();
@@ -1289,8 +1329,12 @@ InResult dijkstra_in_cuda(const Graph& graph, Vertex source, Mode mode,
                 }
                 // Taka sama siatka w obu trybach, bez strojenia pod karte.
                 // Kazdy blok obsluguje kolejne wierzcholki wybranej grupy.
-                in_relax_group<<<grid, threads>>>(csr.row.p, csr.col.p, csr.w.p, distances.p,
-                    selected.p, count ? count->p : nullptr, group_size);
+                if (dense)
+                    in_relax_complete<<<grid, threads>>>(dense_weights->p, distances.p,
+                                                         selected.p, group_size, graph.n);
+                else
+                    in_relax_group<<<grid, threads>>>(csr->row.p, csr->col.p, csr->w.p, distances.p,
+                        selected.p, count ? count->p : nullptr, group_size);
                 LAUNCHED();
                 if (mode == Mode::Hybrid)
                     distances.download(cpu_distances.data());

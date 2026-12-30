@@ -34,6 +34,31 @@ std::vector<Dist> in_minimum_outgoing_weights(const Graph& graph)
     return minimum;
 }
 
+// Pozwala wyliczac pozycje wagi bez przesylania row/col na GPU.
+// Nie zakladamy symetrii wag; sprawdzamy pelny, uporzadkowany graf bez petli.
+bool has_complete_ordered_csr(const Graph& graph)
+{
+    if (!graph.n || graph.row.size() != static_cast<size_t>(graph.n) + 1)
+        return false;
+    const Offset degree = graph.n - 1;
+    const Offset edges = static_cast<Offset>(graph.n) * degree;
+    if (graph.col.size() != edges || graph.weight.size() != edges || graph.row[graph.n] != edges)
+        return false;
+    for (Vertex u = 0; u < graph.n; ++u)
+    {
+        const Offset begin = static_cast<Offset>(u) * degree;
+        if (graph.row[u] != begin)
+            return false;
+        for (Vertex index = 0; index < degree; ++index)
+        {
+            const Vertex expected = index < u ? index : index + 1;
+            if (graph.col[begin + index] != expected)
+                return false;
+        }
+    }
+    return true;
+}
+
 InResult dijkstra_in_cpu(const Graph& graph, Vertex source, bool diagnostic, bool use_out)
 {
     if (source >= graph.n)
