@@ -1,4 +1,5 @@
 #include "wspolne.h"
+#include "dijkstra_in.h"
 #include <cuda_runtime.h>
 #include <cuda_profiler_api.h>
 #include <cmath>
@@ -483,6 +484,108 @@ int grid_size(Vertex n, const Launch& launch, const cudaDeviceProp& prop)
                                                     prop.multiProcessorCount
                                               : 4096;
     return static_cast<int>(std::max(1ULL, std::min(required, cap)));
+}
+
+// Eksperyment IN: osobne kernele nie zmieniaja dotychczasowych algorytmow.
+__global__ void in_initialize(Dist* distances, unsigned char* settled, Vertex n, Vertex source)
+{
+    for (Offset v = blockIdx.x * static_cast<Offset>(blockDim.x) + threadIdx.x;
+         v < n; v += static_cast<Offset>(gridDim.x) * blockDim.x)
+    {
+        distances[v] = v == source ? 0 : INF;
+        if (settled)
+            settled[v] = 0;
+    }
+}
+
+__global__ void in_select(const Dist* distances, unsigned char* settled,
+                          const Dist* minimum_incoming, const Key* minimum, Vertex n,
+                          Key* selected, Vertex* count)
+{
+    const Dist m = minimum->value;
+    for (Offset v = blockIdx.x * static_cast<Offset>(blockDim.x) + threadIdx.x;
+         v < n; v += static_cast<Offset>(gridDim.x) * blockDim.x)
+    {
+        if (!settled[v] && distances[v] < INF && distances[v] - m <= minimum_incoming[v])
+        {
+            const Vertex index = atomicAdd(count, 1U);
+            selected[index] = Key{distances[v], static_cast<Vertex>(v)};
+            settled[v] = 1;
+        }
+    }
+}
+
+// Identyczna relaksacja grupy dla selekcji CPU i GPU. Klucze sa migawka fazy.
+__global__ void in_relax_group(const Offset* row, const Vertex* col, const Weight* weight,
+                               Dist* distances, const Key* selected, const Vertex* device_count,
+                               Vertex cpu_count)
+{
+    const Vertex count = device_count ? *device_count : cpu_count;
+    for (Offset index = blockIdx.x; index < count; index += gridDim.x)
+    {
+        const Key key = selected[index];
+        for (Offset edge = row[key.vertex] + threadIdx.x; edge < row[key.vertex + 1];
+             edge += blockDim.x)
+        {
+            atomicMin(distances + col[edge], plus(key.value, weight[edge]));
+        }
+    }
+}
+
+// Kontrola dodatkowa: caly IN w jednym bloku, bez powrotow po kazdej fazie.
+// Bariera bloku jest poprawna, ale ogranicza ten wariant do jednego SM.
+__global__ void in_persistent(const Offset* row, const Vertex* col, const Weight* weight,
+                              Dist* distances, unsigned char* settled, const Dist* minimum_incoming,
+                              Key* selected, Vertex n, Vertex* phase_count, Vertex* group_sizes)
+{
+    __shared__ Dist minimum;
+    __shared__ Vertex count;
+    Vertex phase = 0;
+    while (true)
+    {
+        Key best{INF, 0xffffffffU};
+        for (Offset v = threadIdx.x; v < n; v += blockDim.x)
+        {
+            if (!settled[v])
+                best = better(best, Key{distances[v], static_cast<Vertex>(v)});
+        }
+        best = block_minimum(best);
+        if (threadIdx.x == 0)
+        {
+            minimum = best.value;
+            count = 0;
+        }
+        __syncthreads();
+        if (minimum == INF)
+            break;
+        for (Offset v = threadIdx.x; v < n; v += blockDim.x)
+        {
+            const bool take = !settled[v] && distances[v] < INF &&
+                              distances[v] - minimum <= minimum_incoming[v];
+            selected[v] = Key{take ? distances[v] : INF, static_cast<Vertex>(v)};
+            if (take)
+            {
+                settled[v] = 1;
+                atomicAdd(&count, 1U);
+            }
+        }
+        __syncthreads();
+        if (threadIdx.x == 0 && group_sizes)
+            group_sizes[phase] = count;
+        for (Vertex v = 0; v < n; ++v)
+        {
+            const Key key = selected[v];
+            if (key.value < INF)
+            {
+                for (Offset edge = row[v] + threadIdx.x; edge < row[v + 1]; edge += blockDim.x)
+                    atomicMin(distances + col[edge], plus(key.value, weight[edge]));
+            }
+        }
+        __syncthreads();
+        ++phase;
+    }
+    if (threadIdx.x == 0)
+        *phase_count = phase;
 }
 
 
@@ -1060,6 +1163,143 @@ Result run_cuda(const Graph& graph, Vertex source, Algorithm algorithm, Mode mod
     result.total_ms = elapsed(start, Clock::now());
     return result;
 }
+InResult dijkstra_in_cuda(const Graph& graph, Vertex source, Mode mode,
+                          bool diagnostic, bool single_block)
+{
+    if (source >= graph.n || (mode != Mode::Hybrid && mode != Mode::Gpu) ||
+        (single_block && mode != Mode::Gpu))
+        throw std::runtime_error("Invalid IN source or mode.");
+    CUDA(cudaSetDevice(0));
+    cudaDeviceProp properties{};
+    CUDA(cudaGetDeviceProperties(&properties, 0));
+    const auto start = Clock::now();
+    InResult result;
+    {
+        const auto minimum_incoming = in_minimum_weights(graph);
+        result.preprocessing_ms = elapsed(start, Clock::now());
+        DeviceCsr csr(graph.row, graph.col, graph.weight);
+        Buffer<Dist> distances(graph.n);
+        Buffer<Key> selected(graph.n);
+        result.timing.distances.resize(graph.n);
+        std::optional<Buffer<unsigned char>> settled;
+        std::optional<Buffer<Dist>> incoming;
+        std::optional<Buffer<Key>> partial, minimum;
+        std::optional<Buffer<Vertex>> count, group_sizes;
+        std::vector<Dist> cpu_distances;
+        std::vector<unsigned char> cpu_settled;
+        std::vector<Key> cpu_selected;
+        const int threads = 256;
+        const int grid = grid_size(graph.n, Launch{}, properties);
+        if (mode == Mode::Hybrid)
+        {
+            cpu_distances.assign(graph.n, INF);
+            cpu_distances[source] = 0;
+            cpu_settled.assign(graph.n, 0);
+            cpu_selected.reserve(graph.n);
+        }
+        else
+        {
+            settled.emplace(graph.n);
+            incoming.emplace(graph.n);
+            incoming->upload(minimum_incoming.data());
+            count.emplace(1);
+            if (!single_block)
+            {
+                partial.emplace(grid);
+                minimum.emplace(1);
+            }
+            else if (diagnostic)
+                group_sizes.emplace(graph.n);
+        }
+        if (diagnostic)
+            result.groups.reserve(graph.n);
+        CUDA(cudaDeviceSynchronize());
+        const auto setup_end = Clock::now();
+        result.timing.setup_ms = elapsed(start, setup_end);
+        in_initialize<<<grid, threads>>>(distances.p, settled ? settled->p : nullptr, graph.n, source);
+        LAUNCHED();
+        if (single_block)
+        {
+            in_persistent<<<1, threads>>>(csr.row.p, csr.col.p, csr.w.p, distances.p,
+                settled->p, incoming->p, selected.p, graph.n, count->p,
+                group_sizes ? group_sizes->p : nullptr);
+            LAUNCHED();
+            Vertex phases = 0;
+            count->download(&phases);
+            result.timing.rounds = phases;
+            if (diagnostic)
+            {
+                result.groups.resize(phases);
+                CUDA(cudaMemcpy(result.groups.data(), group_sizes->p, phases * sizeof(Vertex),
+                                cudaMemcpyDeviceToHost));
+            }
+        }
+        else
+        {
+            while (true)
+            {
+                Vertex group_size = 0;
+                if (mode == Mode::Hybrid)
+                {
+                    Dist m = INF;
+                    for (Vertex v = 0; v < graph.n; ++v)
+                    {
+                        if (!cpu_settled[v])
+                            m = std::min(m, cpu_distances[v]);
+                    }
+                    if (m == INF)
+                        break;
+                    cpu_selected.clear();
+                    for (Vertex v = 0; v < graph.n; ++v)
+                    {
+                        if (!cpu_settled[v] && cpu_distances[v] < INF &&
+                            cpu_distances[v] - m <= minimum_incoming[v])
+                        {
+                            cpu_settled[v] = 1;
+                            cpu_selected.push_back(Key{cpu_distances[v], v});
+                        }
+                    }
+                    group_size = static_cast<Vertex>(cpu_selected.size());
+                    CUDA(cudaMemcpy(selected.p, cpu_selected.data(), group_size * sizeof(Key),
+                                    cudaMemcpyHostToDevice));
+                }
+                else
+                {
+                    count->zero();
+                    find_min<<<grid, threads>>>(distances.p, settled->p, nullptr, graph.n, 1, 0, partial->p);
+                    LAUNCHED();
+                    finish_min<<<1, threads>>>(partial->p, grid, minimum->p, nullptr);
+                    LAUNCHED();
+                    in_select<<<grid, threads>>>(distances.p, settled->p, incoming->p, minimum->p,
+                                                 graph.n, selected.p, count->p);
+                    LAUNCHED();
+                }
+                // Taka sama siatka w obu trybach, bez strojenia pod karte.
+                // Kazdy blok obsluguje kolejne wierzcholki wybranej grupy.
+                in_relax_group<<<grid, threads>>>(csr.row.p, csr.col.p, csr.w.p, distances.p,
+                    selected.p, count ? count->p : nullptr, group_size);
+                LAUNCHED();
+                if (mode == Mode::Hybrid)
+                    distances.download(cpu_distances.data());
+                else
+                {
+                    // CPU sprawdza tylko zakonczenie; nie wyznacza minimum ani grupy.
+                    count->download(&group_size);
+                    if (group_size == 0)
+                        break;
+                }
+                ++result.timing.rounds;
+                if (diagnostic)
+                    result.groups.push_back(group_size);
+            }
+        }
+        result.timing.solve_ms = elapsed(setup_end, Clock::now());
+        distances.download(result.timing.distances.data());
+    } // Total zawiera przygotowanie minIncoming, transfery i zwalnianie zasobow.
+    result.timing.total_ms = elapsed(start, Clock::now());
+    return result;
+}
+
 void cuda_profile(bool start)
 {
     if (start)

@@ -1,4 +1,5 @@
 #include "wspolne.h"
+#include "dijkstra_in.h"
 
 #include <fstream>
 #include <iomanip>
@@ -173,6 +174,8 @@ int run_program(int argc, char* argv[])
 {
     try
     {
+        if (argc >= 2 && std::string(argv[1]) == "eksperyment-in")
+            return run_in_experiment(argc, argv);
         if (argc >= 2 && std::string(argv[1]) == "profil-cpu")
             return run_cpu_profile(argc, argv);
         if (argc >= 2 && std::string(argv[1]) == "profil")
@@ -314,6 +317,7 @@ int main(int argc, char* argv[])
     int exit_code = run_program(argc, argv);
     // Profiler zarzadza procesem; nie czekamy w nim na nacisniecie Enter.
     if (!(argc >= 2 && (std::string(argv[1]) == "profil" ||
+                       std::string(argv[1]) == "eksperyment-in" ||
                        std::string(argv[1]) == "profil-cpu")))
     {
         wait_before_closing_console();

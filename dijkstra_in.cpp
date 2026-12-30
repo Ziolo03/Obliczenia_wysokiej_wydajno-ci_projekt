@@ -1,0 +1,76 @@
+#include "dijkstra_in.h"
+#include <stdexcept>
+
+namespace sssp
+{
+std::vector<Dist> in_minimum_weights(const Graph& graph)
+{
+    std::vector<Dist> minimum(graph.n, INF);
+    for (Vertex v = 0; v < graph.n; ++v)
+    {
+        for (Offset edge = graph.inrow[v]; edge < graph.inrow[v + 1]; ++edge)
+        {
+            minimum[v] = std::min(minimum[v], static_cast<Dist>(graph.inweight[edge]));
+        }
+    }
+    return minimum;
+}
+
+InResult dijkstra_in_cpu(const Graph& graph, Vertex source, bool diagnostic)
+{
+    if (source >= graph.n)
+        throw std::runtime_error("IN: source outside graph.");
+    const auto start = Clock::now();
+    InResult result;
+    {
+        const auto minimum_incoming = in_minimum_weights(graph);
+        result.preprocessing_ms = elapsed(start, Clock::now());
+        auto& distances = result.timing.distances;
+        distances.assign(graph.n, INF);
+        distances[source] = 0;
+        std::vector<unsigned char> settled(graph.n, 0);
+        std::vector<Vertex> selected;
+        selected.reserve(graph.n);
+        if (diagnostic)
+            result.groups.reserve(graph.n);
+        const auto setup_end = Clock::now();
+        result.timing.setup_ms = elapsed(start, setup_end);
+        while (true)
+        {
+            Dist minimum = INF;
+            for (Vertex v = 0; v < graph.n; ++v)
+            {
+                if (!settled[v])
+                    minimum = std::min(minimum, distances[v]);
+            }
+            if (minimum == INF)
+                break;
+            selected.clear();
+            for (Vertex v = 0; v < graph.n; ++v)
+            {
+                // d[v] >= minimum: odejmowanie unika przepelnienia m + minIncoming.
+                if (!settled[v] && distances[v] < INF &&
+                    distances[v] - minimum <= minimum_incoming[v])
+                {
+                    settled[v] = 1;
+                    selected.push_back(v);
+                }
+            }
+            if (diagnostic)
+                result.groups.push_back(static_cast<Vertex>(selected.size()));
+            ++result.timing.rounds;
+            for (Vertex u : selected)
+            {
+                for (Offset edge = graph.row[u]; edge < graph.row[u + 1]; ++edge)
+                {
+                    Vertex v = graph.col[edge];
+                    distances[v] = std::min(distances[v], add_distance(distances[u], graph.weight[edge]));
+                }
+            }
+        }
+        result.timing.solve_ms = elapsed(setup_end, Clock::now());
+    } // Koszt przygotowania i zwalniania buforow nalezy do Total.
+    result.timing.total_ms = elapsed(start, Clock::now());
+    return result;
+}
+} // namespace sssp

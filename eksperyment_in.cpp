@@ -1,0 +1,154 @@
+#include "dijkstra_in.h"
+#include <fstream>
+#include <iomanip>
+#include <iostream>
+#include <numeric>
+#include <random>
+#include <stdexcept>
+
+namespace sssp
+{
+namespace
+{
+InResult run(const Graph& graph, Vertex source, const std::string& variant, bool diagnostic)
+{
+    if (variant == "in-cpu")
+        return dijkstra_in_cpu(graph, source, diagnostic);
+    if (variant == "in-hybrid")
+        return dijkstra_in_cuda(graph, source, Mode::Hybrid, diagnostic);
+    if (variant == "in-gpu")
+        return dijkstra_in_cuda(graph, source, Mode::Gpu, diagnostic);
+    if (variant == "in-gpu-1block")
+        return dijkstra_in_cuda(graph, source, Mode::Gpu, diagnostic, true);
+    InResult result;
+    const Options options;
+    if (variant == "heap-cpu")
+        result.timing = run_cpu(graph, source, Algorithm::DijkstraRelax, options, true);
+    else if (variant == "relax-cpu")
+        result.timing = run_cpu(graph, source, Algorithm::DijkstraRelax, options);
+    else if (variant == "relax-hybrid")
+        result.timing = run_cuda(graph, source, Algorithm::DijkstraRelax, Mode::Hybrid, options);
+    else if (variant == "relax-gpu")
+        result.timing = run_cuda(graph, source, Algorithm::DijkstraRelax, Mode::Gpu, options);
+    else if (variant == "both-gpu")
+        result.timing = run_cuda(graph, source, Algorithm::DijkstraBoth, Mode::Gpu, options);
+    else
+        throw std::runtime_error("Unknown IN experiment variant: " + variant);
+    return result;
+}
+
+int test()
+{
+    std::string reason;
+    if (!cuda_available(reason))
+        throw std::runtime_error("IN CUDA tests required: " + reason);
+    std::vector<Graph> graphs;
+    graphs.push_back(make_graph(1, {}, "singleton"));
+    graphs.push_back(make_graph(5, {}, "isolated"));
+    graphs.push_back(make_graph(6, {{0,1,7},{0,1,2},{1,2,4},{0,2,6},{2,2,1},{3,4,1}}, "parallel-ties-disconnected"));
+    graphs.push_back(make_graph(4, {{0,1,4000000000U},{1,2,4000000000U},{2,3,4000000000U}}, "distance-64bit"));
+    graphs.push_back(make_graph(6, {{0,1,100},{0,2,105},{0,3,109},{1,2,10},{2,3,10},{3,4,2}}, "safe-IN-group"));
+    std::vector<Edge> chain;
+    for (Vertex v = 0; v < 39; ++v)
+        chain.push_back({v, v+1, 1});
+    graphs.push_back(make_graph(40, chain, "one-vertex-per-phase"));
+    std::mt19937 random(51973);
+    for (unsigned index = 0; index < 60; ++index)
+    {
+        const Vertex n = 2 + index % 20;
+        std::vector<Edge> edges;
+        for (Vertex u = 0; u < n; ++u)
+            for (Vertex v = 0; v < n; ++v)
+                if (random() % (index % 2 ? 2 : 5) == 0)
+                {
+                    edges.push_back({u,v,1+random()%103});
+                    if (random()%9==0)
+                        edges.push_back({u,v,1+random()%103});
+                }
+        graphs.push_back(make_graph(n, edges, "random-IN-"+std::to_string(index)));
+    }
+    size_t comparisons = 0;
+    for (const auto& graph : graphs)
+        for (Vertex source : std::vector<Vertex>{0, graph.n-1})
+        {
+            // Niezalezny Floyd-Warshall z dodatnimi wagami i suma Dist.
+            std::vector<std::vector<Dist>> matrix(graph.n, std::vector<Dist>(graph.n, INF));
+            for (Vertex u = 0; u < graph.n; ++u)
+            {
+                matrix[u][u] = 0;
+                for (Offset edge = graph.row[u]; edge < graph.row[u+1]; ++edge)
+                    matrix[u][graph.col[edge]] = std::min(matrix[u][graph.col[edge]], static_cast<Dist>(graph.weight[edge]));
+            }
+            for (Vertex k = 0; k < graph.n; ++k)
+                for (Vertex u = 0; u < graph.n; ++u)
+                    for (Vertex v = 0; v < graph.n; ++v)
+                        if (matrix[u][k] < INF && matrix[k][v] < INF)
+                            matrix[u][v] = std::min(matrix[u][v], matrix[u][k]+matrix[k][v]);
+            const auto reference = dijkstra_cpu_heap(graph, source, Options{});
+            verify(matrix[source], reference.distances, "IN heap reference");
+            ++comparisons;
+            const auto cpu = dijkstra_in_cpu(graph, source, true);
+            for (const std::string variant : {"in-cpu", "in-hybrid", "in-gpu", "in-gpu-1block"})
+            {
+                auto result = run(graph, source, variant, true);
+                verify(matrix[source], result.timing.distances, graph.name+"/"+variant);
+                if (result.groups != cpu.groups || result.groups.size() != result.timing.rounds)
+                    throw std::runtime_error("IN phase groups differ: " + variant);
+                const size_t reachable = std::count_if(matrix[source].begin(), matrix[source].end(),
+                                                       [](Dist distance) { return distance < INF; });
+                if (std::accumulate(result.groups.begin(), result.groups.end(), size_t{0}) != reachable)
+                    throw std::runtime_error("IN settled count differs from reachability.");
+                ++comparisons;
+                // Sprawdzamy takze sciezke bez diagnostycznego zapisu grup.
+                verify(matrix[source], run(graph, source, variant, false).timing.distances, variant);
+                ++comparisons;
+            }
+        }
+    std::cout << "IN_TEST_PASS comparisons=" << comparisons << " CUDA=true\n";
+    return 0;
+}
+} // namespace
+
+int run_in_experiment(int argc, char* argv[])
+{
+    if (argc < 3 || argc > 5)
+        throw std::runtime_error("Usage: program.exe eksperyment-in <analiza|test|variant> [graph.tsp [diag|profil]]");
+    const std::string variant = argv[2];
+    if (variant == "test")
+        return test();
+    Graph graph = load_graph(argc >= 4 ? argv[3] : "gr666.tsp", "complete", 8);
+    const bool diagnostic = variant == "analiza" || (argc == 5 && std::string(argv[4]) == "diag");
+    const bool profile = argc == 5 && std::string(argv[4]) == "profil";
+    if (argc == 5 && !diagnostic && !profile)
+        throw std::runtime_error("Expected diag or profil.");
+    const auto reference = dijkstra_cpu_heap(graph, 0, Options{});
+    const std::string chosen = variant == "analiza" ? "in-cpu" : variant;
+    auto warmup = run(graph, 0, chosen, diagnostic);
+    verify(reference.distances, warmup.timing.distances, "IN warmup");
+    if (profile)
+        cuda_profile(true);
+    auto measured = run(graph, 0, chosen, diagnostic);
+    if (profile)
+        cuda_profile(false);
+    verify(reference.distances, measured.timing.distances, "IN measured");
+    std::cout << std::setprecision(10) << "RESULT variant=" << chosen << " n=" << graph.n
+              << " arcs=" << graph.m() << " total_ms=" << measured.timing.total_ms
+              << " solve_ms=" << measured.timing.solve_ms
+              << " preprocessing_ms=" << measured.preprocessing_ms
+              << " phases=" << measured.timing.rounds << " correct=true\n";
+    if (diagnostic)
+    {
+        std::ofstream output("grupy_"+chosen+".csv");
+        output << "phase,group_size,cumulative\n";
+        Vertex cumulative = 0;
+        for (size_t phase = 0; phase < measured.groups.size(); ++phase)
+        {
+            cumulative += measured.groups[phase];
+            output << phase+1 << ',' << measured.groups[phase] << ',' << cumulative << '\n';
+        }
+        if (!output)
+            throw std::runtime_error("Cannot write phase CSV.");
+    }
+    return 0;
+}
+} // namespace sssp
