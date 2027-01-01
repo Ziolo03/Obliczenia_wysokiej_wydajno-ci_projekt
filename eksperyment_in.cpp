@@ -13,17 +13,20 @@ namespace
 InResult run(const Graph& graph, Vertex source, const std::string& variant, bool diagnostic)
 {
     if (variant == "cpu")
-        return dijkstra_inout_cpu(graph,source,diagnostic);
-    const Mode mode = variant == "gpu" || variant == "csr-gpu" || variant == "packed-gpu"
-                          ? Mode::Gpu : Mode::Hybrid;
-    InOutStorage storage = InOutStorage::Automatic;
-    if (variant == "csr-hybrid" || variant == "csr-gpu")
-        storage = InOutStorage::Csr;
-    else if (variant == "packed-hybrid" || variant == "packed-gpu")
-        storage = InOutStorage::Packed;
-    else if (variant != "cpu+gpu" && variant != "gpu")
-        throw std::runtime_error("Unknown IN/OUT variant: "+variant);
-    return dijkstra_inout_cuda(graph,source,mode,Options{},diagnostic,storage);
+        return dijkstra_inout_cpu(graph, source, diagnostic);
+    const bool staged = variant == "gpu-staged" || variant == "csr-gpu-staged" || variant == "packed-gpu-staged";
+    const bool persistent = variant == "gpu-persistent" || variant == "csr-gpu-persistent" || variant == "packed-gpu-persistent";
+    const bool gpu = staged || persistent || variant == "gpu" || variant == "csr-gpu" || variant == "packed-gpu";
+    if (!gpu && variant != "cpu+gpu" && variant != "csr-hybrid" && variant != "packed-hybrid")
+        throw std::runtime_error("Unknown IN/OUT variant: " + variant);
+    const InOutStorage storage = variant.rfind("csr-", 0) == 0 ? InOutStorage::Csr
+                               : variant.rfind("packed-", 0) == 0 ? InOutStorage::Packed
+                               : InOutStorage::Automatic;
+    const InOutExecution execution = staged ? InOutExecution::Staged
+                                   : persistent ? InOutExecution::Persistent
+                                   : InOutExecution::Automatic;
+    return dijkstra_inout_cuda(graph, source, gpu ? Mode::Gpu : Mode::Hybrid,
+                              Options{}, diagnostic, storage, execution);
 }
 
 int test()
@@ -146,7 +149,9 @@ int test()
                 if (index!=packed.size())
                     throw std::runtime_error("Incorrect packed count.");
             }
-            for (const std::string variant : {"cpu","cpu+gpu","gpu","csr-hybrid","csr-gpu","packed-hybrid","packed-gpu"})
+            for (const std::string variant : {"cpu","cpu+gpu","gpu","csr-hybrid","csr-gpu","packed-hybrid","packed-gpu",
+                "gpu-staged","csr-gpu-staged","packed-gpu-staged",
+                "gpu-persistent","csr-gpu-persistent","packed-gpu-persistent"})
             {
                 const auto result=run(graph,source,variant,true);
                 verify(matrix[source],result.timing.distances,graph.name+"/"+variant);
@@ -161,6 +166,11 @@ int test()
                         result.dense_used!=(pack ? symmetric : (!csr && ordered)))
                         throw std::runtime_error("Incorrect selected representation: "+variant);
                 }
+                const bool staged = variant.find("staged") != std::string::npos;
+                const bool gpu = variant == "gpu" || variant.find("gpu-") != std::string::npos ||
+                                 variant == "csr-gpu" || variant == "packed-gpu";
+                if (result.persistent_used != (gpu && !staged))
+                    throw std::runtime_error("Unexpected persistent/staged execution: " + variant);
                 ++comparisons;
                 verify(matrix[source],run(graph,source,variant,false).timing.distances,variant);
                 ++comparisons;
@@ -168,6 +178,31 @@ int test()
             if (graph.name=="in-only-and-out-only" && source==0 && cpu.groups!=std::vector<Vertex>{1,3,1})
                 throw std::runtime_error("Expected IN-only and OUT-only union.");
         }
+    // Wieksza siatka: sprawdzenie ograniczenia do rezydentnych blokow i grid-stride.
+    const auto large = random_graph(50000, 4, 12517);
+    Options large_options;
+    large_options.launch.block = 1024;
+    const auto expected = dijkstra_cpu_heap(large, 0, Options{});
+    const auto cpu_groups = dijkstra_inout_cpu(large, 0, true);
+    const auto cooperative = dijkstra_inout_cuda(large, 0, Mode::Gpu, large_options, true,
+        InOutStorage::Csr, InOutExecution::Persistent);
+    verify(expected.distances, cooperative.timing.distances, "resident-grid-cap");
+    if (!cooperative.persistent_used || cooperative.groups != cpu_groups.groups ||
+        cooperative.grid_blocks < 1 ||
+        cooperative.grid_blocks > cuda_effective_grid(large.n, large_options.launch))
+        throw std::runtime_error("Cooperative grid cap or phase groups differ.");
+    ++comparisons;
+    std::cout << "COOPERATIVE_GRID_CHECK requested_grid=" << cuda_effective_grid(large.n, large_options.launch)
+              << " actual_grid=" << cooperative.grid_blocks << " correct=true\n";
+    bool rejected = false;
+    try
+    {
+        dijkstra_inout_cuda(graphs.front(), 0, Mode::Hybrid, Options{}, false,
+            InOutStorage::Automatic, InOutExecution::Persistent);
+    }
+    catch (const std::exception&) { rejected = true; }
+    if (!rejected)
+        throw std::runtime_error("Persistent execution in hybrid mode was not rejected.");
     std::cout << "INOUT_TEST_PASS comparisons=" << comparisons << " CUDA=true graphs=" << graphs.size() << '\n';
     return 0;
 }
@@ -176,7 +211,7 @@ int test()
 int run_in_experiment(int argc,char* argv[])
 {
     if (argc<3 || argc>5)
-        throw std::runtime_error("Usage: program.exe eksperyment-inout <test|cpu|cpu+gpu|gpu|csr-hybrid|csr-gpu|packed-hybrid|packed-gpu> [graph.tsp [diag|profil]]");
+        throw std::runtime_error("Usage: program.exe eksperyment-inout <test|cpu|cpu+gpu|gpu|csr-hybrid|csr-gpu|packed-hybrid|packed-gpu|gpu-staged|gpu-persistent> [graph.tsp [diag|profil]]");
     const std::string variant=argv[2];
     if (variant=="test")
         return test();
@@ -196,7 +231,9 @@ int run_in_experiment(int argc,char* argv[])
         << " solve_ms=" << measured.timing.solve_ms << " preprocessing_ms=" << measured.preprocessing_ms
         << " phases=" << measured.timing.rounds << " correct=true dense_used=" << measured.dense_used
         << " validation_ms=" << measured.validation_ms << " packed_used=" << measured.packed_used
-        << " packing_ms=" << measured.packing_ms << '\n';
+        << " packing_ms=" << measured.packing_ms
+        << " persistent_used=" << measured.persistent_used
+        << " grid=" << measured.grid_blocks << '\n';
     if (diagnostic)
     {
         std::ofstream output("grupy_"+variant+".csv");

@@ -2,6 +2,7 @@
 #include "dijkstra_in.h"
 #include <cuda_runtime.h>
 #include <cuda_profiler_api.h>
+#include <cooperative_groups.h>
 #include <cmath>
 #include <optional>
 #include <sstream>
@@ -125,6 +126,12 @@ struct Key
 {
     Dist value;
     Vertex vertex;
+};
+
+struct InOutState
+{
+    Dist minimum, bound;
+    Vertex count, phases;
 };
 
 __host__ __device__ Key better(Key a, Key b)
@@ -524,6 +531,123 @@ __global__ void in_relax_packed_complete(const Weight* weight, Dist* distances,
 
 
 
+// Jedno uruchomienie utrzymuje cala petle IN lub OUT na GPU.
+// Wszystkie watki musza uczestniczyc w kazdej barierze calej siatki.
+__global__ void inout_persistent(const Offset* row, const Vertex* col, const Weight* weight,
+                                 Dist* distances, unsigned char* settled,
+                                 const Dist* incoming, const Dist* outgoing,
+                                 Key* selected, Key* partial_m, Key* partial_l,
+                                 InOutState* state, Vertex* group_sizes, Vertex n,
+                                 bool dense, bool packed)
+{
+    const auto grid = cooperative_groups::this_grid();
+    const Offset rank = blockIdx.x * static_cast<Offset>(blockDim.x) + threadIdx.x;
+    const Offset stride = static_cast<Offset>(gridDim.x) * blockDim.x;
+    if (rank == 0)
+        state->phases = 0;
+    while (true)
+    {
+        Key nearest{INF, 0xffffffffU}, bound{INF, 0xffffffffU};
+        for (Offset v = rank; v < n; v += stride)
+        {
+            if (!settled[v] && distances[v] < INF)
+            {
+                nearest = better(nearest, Key{distances[v], static_cast<Vertex>(v)});
+                if (outgoing[v] < INF)
+                {
+                    const Dist cost = distances[v] > INF-outgoing[v] ? INF : distances[v]+outgoing[v];
+                    bound = better(bound, Key{cost, static_cast<Vertex>(v)});
+                }
+            }
+        }
+        nearest = block_minimum(nearest);
+        if (threadIdx.x == 0)
+            partial_m[blockIdx.x] = nearest;
+        __syncthreads(); // block_minimum ponownie wykorzystuje pamiec wspoldzielona.
+        bound = block_minimum(bound);
+        if (threadIdx.x == 0)
+            partial_l[blockIdx.x] = bound;
+        grid.sync(); // Wszystkie minima blokow sa gotowe.
+
+        if (blockIdx.x == 0)
+        {
+            Key m{INF, 0xffffffffU}, limit{INF, 0xffffffffU};
+            for (unsigned index = threadIdx.x; index < gridDim.x; index += blockDim.x)
+            {
+                m = better(m, partial_m[index]);
+                limit = better(limit, partial_l[index]);
+            }
+            m = block_minimum(m);
+            if (threadIdx.x == 0)
+                state->minimum = m.value;
+            __syncthreads();
+            limit = block_minimum(limit);
+            if (threadIdx.x == 0)
+            {
+                state->bound = limit.value;
+                state->count = 0;
+            }
+        }
+        grid.sync(); // Wszystkie bloki widza m, L i wyzerowany licznik.
+        if (state->minimum == INF)
+            break; // Warunek jest taki sam dla calej siatki.
+
+        for (Offset v = rank; v < n; v += stride)
+        {
+            if (!settled[v] && distances[v] < INF &&
+                (distances[v]-state->minimum <= incoming[v] || distances[v] <= state->bound))
+            {
+                const Vertex index = atomicAdd(&state->count, 1U);
+                selected[index] = Key{distances[v], static_cast<Vertex>(v)};
+                settled[v] = 1;
+            }
+        }
+        grid.sync(); // Migawka CALEJ grupy musi byc gotowa przed relaksacja.
+        const Vertex count = state->count;
+        if (rank == 0 && group_sizes)
+            group_sizes[state->phases] = count;
+        if (dense)
+        {
+            // Jeden wlasciciel celu, bez konkurujacych zapisow i bez atomicMin.
+            for (Offset v = rank; v < n; v += stride)
+            {
+                Dist best = distances[v];
+                for (Vertex index = 0; index < count; ++index)
+                {
+                    const Key key = selected[index];
+                    if (key.vertex != v)
+                    {
+                        Offset edge;
+                        if (packed)
+                        {
+                            const Offset a = min(static_cast<Offset>(key.vertex), v);
+                            const Offset b = max(static_cast<Offset>(key.vertex), v);
+                            edge = a*(2*static_cast<Offset>(n)-a-1)/2+b-a-1;
+                        }
+                        else
+                            edge = static_cast<Offset>(key.vertex)*(n-1)+v-(v>key.vertex ? 1 : 0);
+                        best = min(best, plus(key.value, weight[edge]));
+                    }
+                }
+                distances[v] = best;
+            }
+        }
+        else
+        {
+            // Ogolny CSR: rozne zrodla moga aktualizowac ten sam cel.
+            for (Offset index = blockIdx.x; index < count; index += gridDim.x)
+            {
+                const Key key = selected[index];
+                for (Offset edge = row[key.vertex]+threadIdx.x; edge < row[key.vertex+1]; edge += blockDim.x)
+                    atomicMin(distances+col[edge], plus(key.value, weight[edge]));
+            }
+        }
+        grid.sync(); // Odleglosci musza byc gotowe przed minimum nastepnej fazy.
+        if (rank == 0)
+            ++state->phases;
+    }
+}
+
 Vertex split_vertices(const Graph& g, double share)
 {
     if (g.n < 2)
@@ -880,10 +1004,13 @@ Result run_cuda(const Graph& graph, Vertex source, Algorithm algorithm, Mode mod
     return result;
 }
 InResult dijkstra_inout_cuda(const Graph& graph, Vertex source, Mode mode,
-                            const Options& options, bool diagnostic, InOutStorage storage)
+                            const Options& options, bool diagnostic, InOutStorage storage,
+                            InOutExecution execution)
 {
     if (source >= graph.n || (mode != Mode::Hybrid && mode != Mode::Gpu))
         throw std::runtime_error("Invalid IN/OUT source or mode.");
+    if (mode != Mode::Gpu && execution == InOutExecution::Persistent)
+        throw std::runtime_error("Persistent IN/OUT requires GPU mode.");
     const Launch launch = options.launch;
     if (launch.block < 32 || launch.block > 1024 || (launch.block & (launch.block-1)) ||
         launch.grid_mult < 0 || launch.grid_mult > 64)
@@ -896,6 +1023,23 @@ InResult dijkstra_inout_cuda(const Graph& graph, Vertex source, Mode mode,
     const auto start = Clock::now();
     InResult result;
     {
+        const bool hybrid = mode == Mode::Hybrid;
+        const int threads = launch.block;
+        int grid = grid_size(graph.n, launch, properties);
+        bool persistent = !hybrid && execution != InOutExecution::Staged && properties.cooperativeLaunch;
+        if (persistent)
+        {
+            int blocks_per_sm = 0;
+            CUDA(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocks_per_sm, inout_persistent, threads, 0));
+            const int resident_limit = blocks_per_sm * properties.multiProcessorCount;
+            persistent = resident_limit > 0;
+            if (persistent)
+                grid = std::min(grid, resident_limit); // Wymog poprawnosci grid.sync, bez strojenia.
+        }
+        if (execution == InOutExecution::Persistent && !persistent)
+            throw std::runtime_error("Cooperative IN/OUT launch is not supported on this device.");
+        result.grid_blocks = grid;
+        result.timing.gpu_grid_used = grid;
         std::vector<Weight> packed_weights;
         bool dense = false, packed = false;
         if (storage == InOutStorage::Packed)
@@ -926,8 +1070,6 @@ InResult dijkstra_inout_cuda(const Graph& graph, Vertex source, Mode mode,
         }
         else
             csr.emplace(graph.row, graph.col, graph.weight);
-        const bool hybrid = mode == Mode::Hybrid;
-        const int threads = launch.block, grid = grid_size(graph.n, launch, properties);
         Buffer<Dist> distances(graph.n);
         Buffer<Key> selected(graph.n);
         std::vector<Dist> cpu_distances;
@@ -937,6 +1079,8 @@ InResult dijkstra_inout_cuda(const Graph& graph, Vertex source, Mode mode,
         std::optional<Buffer<Dist>> incoming, outgoing;
         std::optional<Buffer<Key>> partial_m, partial_l, minimum, limit;
         std::optional<Buffer<Vertex>> count;
+        std::optional<Buffer<InOutState>> state;
+        std::optional<Buffer<Vertex>> group_sizes;
         if (hybrid)
         {
             cpu_distances.assign(graph.n, INF);
@@ -953,9 +1097,18 @@ InResult dijkstra_inout_cuda(const Graph& graph, Vertex source, Mode mode,
             outgoing->upload(minimum_outgoing.data());
             partial_m.emplace(grid);
             partial_l.emplace(grid);
-            minimum.emplace(1);
-            limit.emplace(1);
-            count.emplace(1);
+            if (persistent)
+            {
+                state.emplace(1);
+                if (diagnostic)
+                    group_sizes.emplace(graph.n);
+            }
+            else
+            {
+                minimum.emplace(1);
+                limit.emplace(1);
+                count.emplace(1);
+            }
         }
         result.timing.distances.resize(graph.n);
         if (diagnostic)
@@ -965,7 +1118,44 @@ InResult dijkstra_inout_cuda(const Graph& graph, Vertex source, Mode mode,
         result.timing.setup_ms = elapsed(start, setup_end);
         in_initialize<<<grid, threads>>>(distances.p, settled ? settled->p : nullptr, graph.n, source);
         LAUNCHED();
-        while (true)
+        if (persistent)
+        {
+            const Offset* row = csr ? csr->row.p : nullptr;
+            const Vertex* col = csr ? csr->col.p : nullptr;
+            const Weight* weight = dense ? weights->p : csr->w.p;
+            Vertex* groups = group_sizes ? group_sizes->p : nullptr;
+            Vertex n = graph.n;
+            void* args[] = {&row, &col, &weight, &distances.p, &settled->p,
+                &incoming->p, &outgoing->p, &selected.p, &partial_m->p, &partial_l->p,
+                &state->p, &groups, &n, &dense, &packed};
+            const cudaError_t code = cudaLaunchCooperativeKernel(
+                reinterpret_cast<void*>(inout_persistent), dim3(grid), dim3(threads), args, 0, nullptr);
+            if (code != cudaSuccess && execution == InOutExecution::Automatic &&
+                (code == cudaErrorNotSupported || code == cudaErrorCooperativeLaunchTooLarge))
+            {
+                cudaGetLastError();
+                persistent = false;
+                minimum.emplace(1);
+                limit.emplace(1);
+                count.emplace(1);
+            }
+            else
+                CUDA(code);
+            if (persistent)
+            {
+                InOutState final_state{};
+                state->download(&final_state);
+                result.timing.rounds = final_state.phases;
+                result.persistent_used = true;
+                if (diagnostic)
+                {
+                    result.groups.resize(final_state.phases);
+                    CUDA(cudaMemcpy(result.groups.data(), group_sizes->p,
+                        result.groups.size()*sizeof(Vertex), cudaMemcpyDeviceToHost));
+                }
+            }
+        }
+        while (!persistent)
         {
             Vertex group_size = 0;
             if (hybrid)

@@ -82,6 +82,7 @@ struct Result
     double device_timeline_ms = 0;
     Dist rounds = 0, relaxations = 0, buckets = 0;
     int cpu_threads_used = 1;
+    int gpu_grid_used = 0; // Rzeczywista siatka, takze po ograniczeniu cooperative launch.
 };
 
 using Clock = std::chrono::steady_clock;
