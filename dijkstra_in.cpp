@@ -59,6 +59,33 @@ bool has_complete_ordered_csr(const Graph& graph)
     return true;
 }
 
+// Jedna waga dla pary u < v, w kolejnosci gornego trojkata bez przekatnej.
+// Graf z roznymi wagami u->v i v->u musi zachowac ogolna reprezentacje.
+bool pack_symmetric_complete_weights(const Graph& graph, std::vector<Weight>& packed)
+{
+    packed.clear();
+    if (!has_complete_ordered_csr(graph))
+        return false;
+    const Offset pairs = static_cast<Offset>(graph.n) * (graph.n - 1) / 2;
+    packed.resize(static_cast<size_t>(pairs));
+    Offset index = 0;
+    for (Vertex u = 0; u < graph.n; ++u)
+    {
+        for (Vertex v = u + 1; v < graph.n; ++v)
+        {
+            const Weight forward = graph.weight[graph.row[u] + v - 1];
+            const Weight backward = graph.weight[graph.row[v] + u];
+            if (forward != backward)
+            {
+                packed.clear();
+                return false;
+            }
+            packed[index++] = forward;
+        }
+    }
+    return true;
+}
+
 InResult dijkstra_in_cpu(const Graph& graph, Vertex source, bool diagnostic, bool use_out)
 {
     if (source >= graph.n)

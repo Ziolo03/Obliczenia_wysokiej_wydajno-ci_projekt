@@ -25,6 +25,11 @@ InResult run(const Graph& graph, Vertex source, const std::string& variant, bool
         const bool use_out = variant == "inout-dense-hybrid";
         return dijkstra_in_cuda(graph, source, Mode::Hybrid, diagnostic, false, use_out, true);
     }
+    if (variant == "in-packed-hybrid" || variant == "inout-packed-hybrid")
+    {
+        const bool use_out = variant == "inout-packed-hybrid";
+        return dijkstra_in_cuda(graph, source, Mode::Hybrid, diagnostic, false, use_out, false, true);
+    }
     if (variant == "in-gpu")
         return dijkstra_in_cuda(graph, source, Mode::Gpu, diagnostic);
     if (variant == "in-gpu-1block")
@@ -105,6 +110,28 @@ int test()
     graphs.push_back(make_graph(5, unordered, "unordered-complete"));
     graphs.push_back(make_graph(3, {{0,1,7},{0,1,3},{1,0,9},{1,2,2},{2,0,8},{2,1,4}},
                                "duplicate-instead-of-full"));
+    std::mt19937 symmetric_random(150623);
+    for (Vertex n : {2U,3U,4U,8U,17U,33U,65U})
+    {
+        std::vector<Edge> edges;
+        for (Vertex u = 0; u < n; ++u)
+            for (Vertex v = u + 1; v < n; ++v)
+            {
+                const Weight weight = 1 + symmetric_random() % 100003;
+                edges.push_back({u,v,weight});
+                edges.push_back({v,u,weight});
+            }
+        graphs.push_back(make_graph(n, edges, "symmetric-complete-"+std::to_string(n)));
+    }
+    const Weight largest = std::numeric_limits<Weight>::max();
+    graphs.push_back(make_graph(3, {{0,1,largest},{0,2,largest},{1,0,largest},
+                                   {1,2,largest},{2,0,largest},{2,1,largest}},
+                               "symmetric-complete-max-weight"));
+    graphs.push_back(make_graph(3, {{0,2,8},{0,1,3},{1,2,4},{1,0,3},{2,1,4},{2,0,8}},
+                               "unordered-symmetric-complete"));
+    // Roznica dopiero w ostatniej parze: trzeba sprawdzic cala macierz.
+    graphs.push_back(make_graph(3, {{0,1,3},{0,2,8},{1,0,3},{1,2,4},{2,0,8},{2,1,5}},
+                               "last-pair-asymmetric"));
     size_t comparisons = 0;
     for (const auto& graph : graphs)
         for (Vertex source : std::vector<Vertex>{0, graph.n-1})
@@ -142,6 +169,42 @@ int test()
                 ++comparisons;
             }
             const auto inout_cpu = dijkstra_in_cpu(graph, source, true, true);
+            // Niezaleznie sprawdzamy oczekiwany wybor zapisu trojkatnego i kazda wage.
+            bool expected_packed = has_complete_ordered_csr(graph);
+            std::vector<std::vector<Weight>> edge_weights(graph.n, std::vector<Weight>(graph.n, 0));
+            for (Vertex u = 0; u < graph.n; ++u)
+                for (Offset edge = graph.row[u]; edge < graph.row[u+1]; ++edge)
+                    edge_weights[u][graph.col[edge]] = graph.weight[edge];
+            for (Vertex u = 0; u < graph.n; ++u)
+                for (Vertex v = u + 1; v < graph.n; ++v)
+                    expected_packed = expected_packed && edge_weights[u][v] == edge_weights[v][u];
+            std::vector<Weight> packed_weights{123};
+            if (pack_symmetric_complete_weights(graph, packed_weights) != expected_packed)
+                throw std::runtime_error("Packed symmetry/layout validation differs.");
+            if (expected_packed)
+            {
+                size_t index = 0;
+                for (Vertex u = 0; u < graph.n; ++u)
+                    for (Vertex v = u + 1; v < graph.n; ++v)
+                        if (packed_weights.at(index++) != edge_weights[u][v])
+                            throw std::runtime_error("Incorrect packed edge order or value.");
+                if (packed_weights.size() != index)
+                    throw std::runtime_error("Incorrect packed weight count.");
+            }
+            else if (!packed_weights.empty())
+                throw std::runtime_error("Rejected graph left partial packed data.");
+            for (const std::string variant : {"in-packed-hybrid", "inout-packed-hybrid"})
+            {
+                const auto& groups = variant == "inout-packed-hybrid" ? inout_cpu.groups : cpu.groups;
+                const auto result = run(graph, source, variant, true);
+                verify(matrix[source], result.timing.distances, graph.name+"/"+variant);
+                if (result.packed_used != expected_packed || result.dense_used != expected_packed ||
+                    result.groups != groups || result.groups.size() != result.timing.rounds)
+                    throw std::runtime_error("Packed backend or phase groups differ: " + variant);
+                ++comparisons;
+                verify(matrix[source], run(graph, source, variant, false).timing.distances, variant);
+                ++comparisons;
+            }
             for (const std::string variant : {"in-dense-hybrid", "inout-dense-hybrid"})
             {
                 const bool use_out = variant == "inout-dense-hybrid";
@@ -212,7 +275,9 @@ int run_in_experiment(int argc, char* argv[])
               << " preprocessing_ms=" << measured.preprocessing_ms
               << " phases=" << measured.timing.rounds << " correct=true"
               << " dense_used=" << measured.dense_used
-              << " validation_ms=" << measured.validation_ms << '\n';
+              << " validation_ms=" << measured.validation_ms
+              << " packed_used=" << measured.packed_used
+              << " packing_ms=" << measured.packing_ms << '\n';
     if (diagnostic)
     {
         std::ofstream output("grupy_"+chosen+".csv");

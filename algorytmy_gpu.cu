@@ -555,6 +555,30 @@ __global__ void in_relax_complete(const Weight* weight, Dist* distances,
     }
 }
 
+// Graf pelny i symetryczny: jedna waga dla pary, nadal jeden watek na cel.
+// Indeks gornego trojkata jest taki sam dla u->v oraz v->u.
+__global__ void in_relax_packed_complete(const Weight* weight, Dist* distances,
+                                         const Key* selected, Vertex count, Vertex n)
+{
+    for (Offset v = blockIdx.x * static_cast<Offset>(blockDim.x) + threadIdx.x;
+         v < n; v += static_cast<Offset>(gridDim.x) * blockDim.x)
+    {
+        Dist best = distances[v];
+        for (Vertex index = 0; index < count; ++index)
+        {
+            const Key key = selected[index];
+            if (key.vertex != v)
+            {
+                const Offset a = min(static_cast<Offset>(key.vertex), v);
+                const Offset b = max(static_cast<Offset>(key.vertex), v);
+                const Offset edge = a * (2 * static_cast<Offset>(n) - a - 1) / 2 + b - a - 1;
+                best = min(best, plus(key.value, weight[edge]));
+            }
+        }
+        distances[v] = best;
+    }
+}
+
 // Kontrola dodatkowa: caly IN w jednym bloku, bez powrotow po kazdej fazie.
 // Bariera bloku jest poprawna, ale ogranicza ten wariant do jednego SM.
 __global__ void in_persistent(const Offset* row, const Vertex* col, const Weight* weight,
@@ -1187,11 +1211,12 @@ Result run_cuda(const Graph& graph, Vertex source, Algorithm algorithm, Mode mod
     return result;
 }
 InResult dijkstra_in_cuda(const Graph& graph, Vertex source, Mode mode,
-                          bool diagnostic, bool single_block, bool use_out, bool dense_requested)
+                          bool diagnostic, bool single_block, bool use_out, bool dense_requested,
+                          bool packed_requested)
 {
     if (source >= graph.n || (mode != Mode::Hybrid && mode != Mode::Gpu) ||
         (single_block && mode != Mode::Gpu) || (use_out && mode != Mode::Hybrid) ||
-        (dense_requested && mode != Mode::Hybrid))
+        ((dense_requested || packed_requested) && mode != Mode::Hybrid))
         throw std::runtime_error("Invalid IN source or mode.");
     CUDA(cudaSetDevice(0));
     cudaDeviceProp properties{};
@@ -1200,7 +1225,18 @@ InResult dijkstra_in_cuda(const Graph& graph, Vertex source, Mode mode,
     InResult result;
     {
         bool dense = false;
-        if (dense_requested)
+        bool packed = false;
+        std::vector<Weight> packed_weights;
+        if (packed_requested)
+        {
+            const auto packing_start = Clock::now();
+            packed = pack_symmetric_complete_weights(graph, packed_weights);
+            result.packing_ms = elapsed(packing_start, Clock::now());
+            result.packed_used = packed;
+            dense = packed;
+            result.dense_used = dense;
+        }
+        else if (dense_requested)
         {
             const auto validation_start = Clock::now();
             dense = has_complete_ordered_csr(graph);
@@ -1215,8 +1251,9 @@ InResult dijkstra_in_cuda(const Graph& graph, Vertex source, Mode mode,
         std::optional<Buffer<Weight>> dense_weights;
         if (dense)
         {
-            dense_weights.emplace(graph.weight.size());
-            dense_weights->upload(graph.weight.data());
+            const auto& weights = packed ? packed_weights : graph.weight;
+            dense_weights.emplace(weights.size());
+            dense_weights->upload(weights.data());
         }
         else
             csr.emplace(graph.row, graph.col, graph.weight);
@@ -1329,7 +1366,10 @@ InResult dijkstra_in_cuda(const Graph& graph, Vertex source, Mode mode,
                 }
                 // Taka sama siatka w obu trybach, bez strojenia pod karte.
                 // Kazdy blok obsluguje kolejne wierzcholki wybranej grupy.
-                if (dense)
+                if (packed)
+                    in_relax_packed_complete<<<grid, threads>>>(dense_weights->p, distances.p,
+                                                                selected.p, group_size, graph.n);
+                else if (dense)
                     in_relax_complete<<<grid, threads>>>(dense_weights->p, distances.p,
                                                          selected.p, group_size, graph.n);
                 else
