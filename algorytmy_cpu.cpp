@@ -1,10 +1,10 @@
 #include "wspolne.h"
+#include "dijkstra_in.h"
 
 #include <functional>
 #include <queue>
 #include <stdexcept>
 #include <utility>
-#include <omp.h>
 
 namespace sssp
 {
@@ -62,7 +62,7 @@ Result dijkstra_cpu_scan(const Graph& graph, Vertex source, const Options& optio
     return result;
 }
 
-// Dijkstra z kopcem: dodatkowy punkt odniesienia i wynik wzorcowy do weryfikacji.
+// Zwykla Dijkstra na CPU: kopiec; zatwierdzamy jeden wierzcholek w kroku.
 Result dijkstra_cpu_heap(const Graph& graph, Vertex source, const Options& options)
 {
     typedef std::pair<Dist, Vertex> QueueEntry;
@@ -109,213 +109,6 @@ Result dijkstra_cpu_heap(const Graph& graph, Vertex source, const Options& optio
     return result;
 }
 
-// WERSJA 1: rownolegle minimum, sekwencyjna relaksacja.
-Result dijkstra_cpu_parallel_min(const Graph& graph, Vertex source, const Options& options)
-{
-    Result result;
-    result.distances.assign(graph.n, INF);
-    result.distances[source] = 0;
-    std::vector<unsigned char> visited(graph.n, 0);
-    omp_set_dynamic(0);
-
-    for (Vertex iteration = 0; iteration < graph.n; ++iteration)
-    {
-        Vertex nearest_vertex = graph.n;
-        Dist nearest_distance = INF;
-
-        // Tylko ten etap jest rownolegly. Koniec regionu synchronizuje watki.
-#pragma omp parallel num_threads(options.cpu_threads)
-        {
-            if (omp_get_thread_num() == 0)
-            {
-                result.cpu_threads_used = omp_get_num_threads();
-            }
-            Vertex local_vertex = graph.n;
-            Dist local_distance = INF;
-
-#pragma omp for schedule(static) nowait
-            for (int vertex = 0; vertex < static_cast<int>(graph.n); ++vertex)
-            {
-                if (!visited[vertex] && result.distances[vertex] < local_distance)
-                {
-                    local_vertex = static_cast<Vertex>(vertex);
-                    local_distance = result.distances[vertex];
-                }
-            }
-
-#pragma omp critical(dijkstra_minimum)
-            {
-                if (local_distance < nearest_distance ||
-                    (local_distance == nearest_distance && local_vertex < nearest_vertex))
-                {
-                    nearest_vertex = local_vertex;
-                    nearest_distance = local_distance;
-                }
-            }
-        }
-
-        if (nearest_vertex == graph.n)
-        {
-            break;
-        }
-        visited[nearest_vertex] = 1;
-        ++result.rounds;
-
-        // Po dolaczeniu wszystkich watkow relaksujemy krawedzie SEKWENCYJNIE.
-        for (Offset edge = graph.row[nearest_vertex]; edge < graph.row[nearest_vertex + 1]; ++edge)
-        {
-            Vertex neighbour = graph.col[edge];
-            Dist candidate = add_distance(nearest_distance, graph.weight[edge]);
-            result.distances[neighbour] = std::min(result.distances[neighbour], candidate);
-            if (options.stats)
-            {
-                ++result.relaxations;
-            }
-        }
-    }
-    return result;
-}
-
-// WERSJA 2: sekwencyjne minimum, rownolegla relaksacja.
-Result dijkstra_cpu_parallel_relax(const Graph& graph, Vertex source, const Options& options)
-{
-    Result result;
-    result.distances.assign(graph.n, INF);
-    result.distances[source] = 0;
-    std::vector<unsigned char> visited(graph.n, 0);
-
-    // Osobny zamek na cel zabezpiecza krawedzie rownolegle do tego samego sasiada.
-    std::vector<omp_lock_t> locks(graph.n);
-    for (Vertex vertex = 0; vertex < graph.n; ++vertex)
-    {
-        omp_init_lock(&locks[vertex]);
-    }
-    omp_set_dynamic(0);
-
-    for (Vertex iteration = 0; iteration < graph.n; ++iteration)
-    {
-        Vertex nearest_vertex = graph.n;
-        Dist nearest_distance = INF;
-
-        // Minimum celowo wybiera JEDEN watek.
-        for (Vertex vertex = 0; vertex < graph.n; ++vertex)
-        {
-            if (!visited[vertex] && result.distances[vertex] < nearest_distance)
-            {
-                nearest_vertex = vertex;
-                nearest_distance = result.distances[vertex];
-            }
-        }
-        if (nearest_vertex == graph.n)
-        {
-            break;
-        }
-        visited[nearest_vertex] = 1;
-        ++result.rounds;
-        Dist round_relaxations = 0;
-
-#pragma omp parallel num_threads(options.cpu_threads) reduction(+ : round_relaxations)
-        {
-            if (omp_get_thread_num() == 0)
-            {
-                result.cpu_threads_used = omp_get_num_threads();
-            }
-#pragma omp for schedule(static)
-            for (std::int64_t edge = static_cast<std::int64_t>(graph.row[nearest_vertex]);
-                 edge < static_cast<std::int64_t>(graph.row[nearest_vertex + 1]); ++edge)
-            {
-                Vertex neighbour = graph.col[edge];
-                Dist candidate = add_distance(nearest_distance, graph.weight[edge]);
-                omp_set_lock(&locks[neighbour]);
-                if (candidate < result.distances[neighbour])
-                {
-                    result.distances[neighbour] = candidate;
-                }
-                omp_unset_lock(&locks[neighbour]);
-                if (options.stats)
-                {
-                    ++round_relaxations;
-                }
-            }
-        }
-        result.relaxations += round_relaxations;
-    }
-
-    for (Vertex vertex = 0; vertex < graph.n; ++vertex)
-    {
-        omp_destroy_lock(&locks[vertex]);
-    }
-    return result;
-}
-
-
-// Oba etapy rownolegle w jednym zespole OpenMP utrzymywanym przez cala petle.
-Result dijkstra_cpu_parallel_both(const Graph& graph, Vertex source, const Options& options)
-{
-    Result result;
-    result.distances.assign(graph.n, INF);
-    result.distances[source] = 0;
-    std::vector<unsigned char> visited(graph.n, 0);
-    std::vector<omp_lock_t> locks(graph.n);
-    for (Vertex vertex = 0; vertex < graph.n; ++vertex)
-        omp_init_lock(&locks[vertex]);
-    using Candidate = std::pair<Dist, Vertex>;
-    std::vector<Candidate> minima(options.cpu_threads, {INF, graph.n});
-    Candidate chosen{INF, graph.n};
-    Dist round_relaxations = 0;
-    omp_set_dynamic(0);
-
-#pragma omp parallel num_threads(options.cpu_threads)
-    {
-#pragma omp single
-        result.cpu_threads_used = omp_get_num_threads();
-        for (Vertex iteration = 0; iteration < graph.n; ++iteration)
-        {
-            Candidate local{INF, graph.n};
-#pragma omp for schedule(static) nowait
-            for (int vertex = 0; vertex < static_cast<int>(graph.n); ++vertex)
-            {
-                if (!visited[vertex])
-                    local = std::min(local, Candidate{result.distances[vertex], vertex});
-            }
-            minima[omp_get_thread_num()] = local;
-#pragma omp barrier
-#pragma omp single
-            {
-                chosen = {INF, graph.n};
-                for (int thread = 0; thread < result.cpu_threads_used; ++thread)
-                    chosen = std::min(chosen, minima[thread]);
-                round_relaxations = 0;
-                if (chosen.first < INF)
-                {
-                    visited[chosen.second] = 1;
-                    ++result.rounds;
-                }
-            }
-            if (chosen.first >= INF)
-                break;
-#pragma omp for schedule(static) reduction(+ : round_relaxations)
-            for (std::int64_t edge = static_cast<std::int64_t>(graph.row[chosen.second]);
-                 edge < static_cast<std::int64_t>(graph.row[chosen.second + 1]); ++edge)
-            {
-                Vertex target = graph.col[edge];
-                Dist candidate = add_distance(chosen.first, graph.weight[edge]);
-                omp_set_lock(&locks[target]);
-                result.distances[target] = std::min(result.distances[target], candidate);
-                omp_unset_lock(&locks[target]);
-                if (options.stats)
-                    ++round_relaxations;
-            }
-#pragma omp single
-            result.relaxations += round_relaxations;
-        }
-    }
-    for (Vertex vertex = 0; vertex < graph.n; ++vertex)
-        omp_destroy_lock(&locks[vertex]);
-    return result;
-}
-
-// Bellman-Ford: odczyt z poprzedniej rundy, zapis do osobnego bufora.
 Result bellman_ford_cpu(const Graph& graph, Vertex source, const Options& options)
 {
     Result result;
@@ -500,11 +293,9 @@ Result delta_stepping_cpu(const Graph& graph, Vertex source, const Options& opti
 }
 
 // Wspolne wywolanie dla pomiarow i testow.
-Result run_cpu(const Graph& graph, Vertex source, Algorithm algorithm, const Options& options,
-               bool use_heap)
+Result run_cpu(const Graph& graph, Vertex source, Algorithm algorithm, const Options& options)
 {
     if (source >= graph.n || options.delta == 0 || options.delta >= INF ||
-        options.cpu_threads < 1 || options.cpu_threads > 256 ||
         graph.n > static_cast<Vertex>(std::numeric_limits<int>::max()))
     {
         throw std::runtime_error("Invalid source or delta.");
@@ -515,30 +306,11 @@ Result run_cpu(const Graph& graph, Vertex source, Algorithm algorithm, const Opt
 
     switch (algorithm)
     {
-    case Algorithm::DijkstraMin:
-        if (use_heap)
-        {
-            result = dijkstra_cpu_heap(graph, source, options);
-        }
-        else
-        {
-            result = dijkstra_cpu_parallel_min(graph, source, options);
-        }
+    case Algorithm::Dijkstra:
+        result = dijkstra_cpu_heap(graph, source, options);
         break;
-    case Algorithm::DijkstraRelax:
-        if (use_heap)
-        {
-            result = dijkstra_cpu_heap(graph, source, options);
-        }
-        else
-        {
-            result = dijkstra_cpu_parallel_relax(graph, source, options);
-        }
-        break;
-    case Algorithm::DijkstraBoth:
-        result = use_heap ? dijkstra_cpu_heap(graph, source, options)
-                          : dijkstra_cpu_parallel_both(graph, source, options);
-        break;
+    case Algorithm::DijkstraInOut:
+        return dijkstra_inout_cpu(graph, source, options.stats).timing;
     case Algorithm::BellmanFord:
         result = bellman_ford_cpu(graph, source, options);
         break;
@@ -574,12 +346,10 @@ std::string algorithm_name(Algorithm algorithm)
 {
     switch (algorithm)
     {
-    case Algorithm::DijkstraMin:
-        return "dijkstra-min";
-    case Algorithm::DijkstraRelax:
-        return "dijkstra-relax";
-    case Algorithm::DijkstraBoth:
-        return "dijkstra-both";
+    case Algorithm::Dijkstra:
+        return "dijkstra";
+    case Algorithm::DijkstraInOut:
+        return "dijkstra-inout";
     case Algorithm::BellmanFord:
         return "bellman-ford";
     case Algorithm::Delta:
@@ -604,8 +374,7 @@ std::string mode_name(Mode mode)
 
 bool is_dijkstra(Algorithm algorithm)
 {
-    return algorithm == Algorithm::DijkstraMin || algorithm == Algorithm::DijkstraRelax ||
-           algorithm == Algorithm::DijkstraBoth;
+    return algorithm == Algorithm::Dijkstra || algorithm == Algorithm::DijkstraInOut;
 }
 
 } // namespace sssp

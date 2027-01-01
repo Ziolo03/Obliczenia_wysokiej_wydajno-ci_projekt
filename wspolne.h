@@ -48,9 +48,8 @@ struct Graph
 };
 enum class Algorithm
 {
-    DijkstraMin,
-    DijkstraRelax,
-    DijkstraBoth,
+    Dijkstra,
+    DijkstraInOut,
     BellmanFord,
     Delta
 };
@@ -71,7 +70,6 @@ struct Options
 {
     Dist delta = 64;
     double cpu_share = 0.2;
-    int cpu_threads = 4;
     Launch launch;
     bool stats = false;
 };
@@ -102,12 +100,9 @@ Graph make_graph(Vertex n, const std::vector<Edge>& edges, const std::string& na
 Graph load_graph(const std::string& file, const std::string& topology, unsigned k);
 Graph random_graph(Vertex n, unsigned degree, std::uint64_t seed);
 Dist tsplib_distance(const Point& a, const Point& b, const std::string& type);
-Result run_cpu(const Graph&, Vertex, Algorithm, const Options&, bool heap = false);
+Result run_cpu(const Graph&, Vertex, Algorithm, const Options&);
 Result dijkstra_cpu_scan(const Graph&, Vertex, const Options&);
 Result dijkstra_cpu_heap(const Graph&, Vertex, const Options&);
-Result dijkstra_cpu_parallel_min(const Graph&, Vertex, const Options&);
-Result dijkstra_cpu_parallel_relax(const Graph&, Vertex, const Options&);
-Result dijkstra_cpu_parallel_both(const Graph&, Vertex, const Options&);
 Result bellman_ford_cpu(const Graph&, Vertex, const Options&);
 Result delta_stepping_cpu(const Graph&, Vertex, const Options&);
 Result run_cuda(const Graph&, Vertex, Algorithm, Mode, const Options&);

@@ -86,7 +86,7 @@ bool pack_symmetric_complete_weights(const Graph& graph, std::vector<Weight>& pa
     return true;
 }
 
-InResult dijkstra_in_cpu(const Graph& graph, Vertex source, bool diagnostic, bool use_out)
+InResult dijkstra_inout_cpu(const Graph& graph, Vertex source, bool diagnostic)
 {
     if (source >= graph.n)
         throw std::runtime_error("IN: source outside graph.");
@@ -94,8 +94,7 @@ InResult dijkstra_in_cpu(const Graph& graph, Vertex source, bool diagnostic, boo
     InResult result;
     {
         const auto minimum_incoming = in_minimum_weights(graph);
-        const auto minimum_outgoing = use_out ? in_minimum_outgoing_weights(graph)
-                                             : std::vector<Dist>{};
+        const auto minimum_outgoing = in_minimum_outgoing_weights(graph);
         result.preprocessing_ms = elapsed(start, Clock::now());
         auto& distances = result.timing.distances;
         distances.assign(graph.n, INF);
@@ -116,7 +115,7 @@ InResult dijkstra_in_cpu(const Graph& graph, Vertex source, bool diagnostic, boo
                 if (!settled[v])
                 {
                     minimum = std::min(minimum, distances[v]);
-                    if (use_out && distances[v] < INF && minimum_outgoing[v] < INF)
+                    if (distances[v] < INF && minimum_outgoing[v] < INF)
                     {
                         const Dist bound = distances[v] > INF - minimum_outgoing[v]
                                                ? INF : distances[v] + minimum_outgoing[v];
@@ -132,7 +131,7 @@ InResult dijkstra_in_cpu(const Graph& graph, Vertex source, bool diagnostic, boo
                 // d[v] >= minimum: odejmowanie unika przepelnienia m + minIncoming.
                 if (!settled[v] && distances[v] < INF &&
                     (distances[v] - minimum <= minimum_incoming[v] ||
-                     (use_out && distances[v] <= outgoing_bound)))
+                     distances[v] <= outgoing_bound))
                 {
                     settled[v] = 1;
                     selected.push_back(v);
@@ -147,6 +146,8 @@ InResult dijkstra_in_cpu(const Graph& graph, Vertex source, bool diagnostic, boo
                 {
                     Vertex v = graph.col[edge];
                     distances[v] = std::min(distances[v], add_distance(distances[u], graph.weight[edge]));
+                    if (diagnostic)
+                        ++result.timing.relaxations;
                 }
             }
         }

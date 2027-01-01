@@ -18,7 +18,6 @@ using namespace sssp;
 // USTAWIENIA EKSPERYMENTU. Zmieniasz je tutaj, przed kompilacja programu.
 const Vertex SOURCE_VERTEX = 0; // 0 oznacza punkt nr 1 w pliku TSPLIB.
 const unsigned REPETITIONS = 5; // Poza tym jest jedno uruchomienie rozgrzewkowe.
-const int CPU_THREADS = 4;      // Tylko rownolegly etap obu wersji Dijkstry na CPU.
 const Dist DELTA = 64;
 const double CPU_SHARE = 0.20;                 // Czesc pracy CPU w hybrydzie Bellmana-Forda.
 const std::string GRAPH_TOPOLOGY = "complete"; // "complete" albo "knn".
@@ -26,12 +25,10 @@ const unsigned NEIGHBOURS = 8;                 // Uzywane tylko dla "knn".
 
 Algorithm parse_algorithm(const std::string& name)
 {
-    if (name == "dijkstra-min")
-        return Algorithm::DijkstraMin;
-    if (name == "dijkstra-relax")
-        return Algorithm::DijkstraRelax;
-    if (name == "dijkstra-both")
-        return Algorithm::DijkstraBoth;
+    if (name == "dijkstra")
+        return Algorithm::Dijkstra;
+    if (name == "dijkstra-inout")
+        return Algorithm::DijkstraInOut;
     if (name == "bellman-ford")
         return Algorithm::BellmanFord;
     if (name == "delta")
@@ -69,7 +66,6 @@ int run_cpu_profile(int argc, char* argv[])
     Graph graph = load_graph(argc >= 4 ? argv[3] : "gr666.tsp", GRAPH_TOPOLOGY, NEIGHBOURS);
     Options options;
     options.delta = DELTA;
-    options.cpu_threads = CPU_THREADS;
     Result reference = dijkstra_cpu_heap(graph, SOURCE_VERTEX, options);
     Result warmup = run_cpu(graph, SOURCE_VERTEX, algorithm, options);
     verify(reference.distances, warmup.distances, "Rozgrzewka CPU");
@@ -102,7 +98,7 @@ int run_profile(int argc, char* argv[])
     if (argc < 4 || argc > 6)
     {
         throw std::runtime_error(
-            "Uzycie: program.exe profil <dijkstra-min|dijkstra-relax|dijkstra-both|bellman-ford|delta> "
+            "Uzycie: program.exe profil <dijkstra|dijkstra-inout|bellman-ford|delta> "
             "<cpu|cpu+gpu|gpu> [plik.tsp [rozmiar_bloku]]");
     }
 
@@ -139,13 +135,12 @@ int run_profile(int argc, char* argv[])
     }
     options.delta = DELTA;
     options.cpu_share = CPU_SHARE;
-    options.cpu_threads = CPU_THREADS;
     std::string reason;
     const bool gpu_available = cuda_available(reason);
     if (mode != Mode::Cpu && !gpu_available)
         throw std::runtime_error("GPU niedostepne: " + reason);
 
-    Result reference = run_cpu(graph, SOURCE_VERTEX, algorithm, options, true);
+    Result reference = run_cpu(graph, SOURCE_VERTEX, Algorithm::Dijkstra, options);
     auto run = [&]() {
         return mode == Mode::Cpu ? run_cpu(graph, SOURCE_VERTEX, algorithm, options)
                                  : run_cuda(graph, SOURCE_VERTEX, algorithm, mode, options);
@@ -174,7 +169,7 @@ int run_program(int argc, char* argv[])
 {
     try
     {
-        if (argc >= 2 && std::string(argv[1]) == "eksperyment-in")
+        if (argc >= 2 && std::string(argv[1]) == "eksperyment-inout")
             return run_in_experiment(argc, argv);
         if (argc >= 2 && std::string(argv[1]) == "profil-cpu")
             return run_cpu_profile(argc, argv);
@@ -211,18 +206,17 @@ int run_program(int argc, char* argv[])
         Options options;
         options.delta = DELTA;
         options.cpu_share = CPU_SHARE;
-        options.cpu_threads = CPU_THREADS;
 
-        std::cout << "Najkrotsze sciezki: Dijkstra, Bellman-Ford, Delta-stepping\n";
+        std::cout << "Najkrotsze sciezki: Dijkstra, Dijkstra IN lub OUT, Bellman-Ford, Delta-stepping\n";
         std::cout << "Graf: " << graph.name << ", wierzcholki: " << graph.n
                   << ", luki: " << graph.m() << '\n';
         std::cout << "Zrodlo: " << SOURCE_VERTEX << ", delta: " << DELTA
-                  << ", liczba pomiarow: " << REPETITIONS << ", watki CPU Dijkstry: " << CPU_THREADS
+                  << ", liczba pomiarow: " << REPETITIONS
                   << "\n\n";
 
         // Obliczamy wzorcowa tablice odleglosci. Kazdy wariant bedzie z nia porownany.
         Result reference_result =
-            run_cpu(graph, SOURCE_VERTEX, Algorithm::DijkstraMin, options, true);
+            run_cpu(graph, SOURCE_VERTEX, Algorithm::Dijkstra, options);
 
         std::string gpu_error;
         bool gpu_available = cuda_available(gpu_error);
@@ -236,10 +230,10 @@ int run_program(int argc, char* argv[])
             std::cout << "Wykonuje tylko wersje CPU.\n\n";
         }
 
-        // Trzy wersje Dijkstry sa osobnymi pozycjami eksperymentu.
-        const Algorithm algorithms[] = {Algorithm::DijkstraMin, Algorithm::DijkstraRelax, Algorithm::DijkstraBoth,
+        // Cztery algorytmy, kazdy w trzech trybach wykonania.
+        const Algorithm algorithms[] = {Algorithm::Dijkstra, Algorithm::DijkstraInOut,
                                         Algorithm::BellmanFord, Algorithm::Delta};
-        const unsigned ALGORITHM_COUNT = 5;
+        const unsigned ALGORITHM_COUNT = 4;
 
         std::ofstream summary_csv("wyniki.csv");
         std::ofstream raw_csv("pomiary.csv");
@@ -252,9 +246,9 @@ int run_program(int argc, char* argv[])
                     << "block,effective_grid,cpu_threads,rundy,kubelki,relaksacje,poprawny\n";
         raw_csv << "algorytm,wariant,powtorzenie,total_ms,solve_ms,poprawny\n";
 
-        std::cout << "\nDijkstra-min: rownolegle minimum, sekwencyjna relaksacja.\n"
-                  << "Dijkstra-relax: sekwencyjne minimum, rownolegla relaksacja.\n"
-                  << "Dijkstra-both: rownolegle minimum i relaksacja.\n\n";
+        std::cout << "\nDijkstra: jeden zatwierdzony wierzcholek na krok.\n"
+                  << "Dijkstra IN lub OUT: bezpieczna grupa na faze.\n"
+                  << "Kazdy algorytm: cpu, cpu+gpu, gpu.\n\n";
         std::cout << std::left << std::setw(22) << "Algorytm / wersja" << std::setw(16) << "Wariant"
                   << std::setw(16) << "Caly czas [ms]" << std::setw(16) << "Solve [ms]"
                   << "Wynik\n";
@@ -317,7 +311,7 @@ int main(int argc, char* argv[])
     int exit_code = run_program(argc, argv);
     // Profiler zarzadza procesem; nie czekamy w nim na nacisniecie Enter.
     if (!(argc >= 2 && (std::string(argv[1]) == "profil" ||
-                       std::string(argv[1]) == "eksperyment-in" ||
+                       std::string(argv[1]) == "eksperyment-inout" ||
                        std::string(argv[1]) == "profil-cpu")))
     {
         wait_before_closing_console();

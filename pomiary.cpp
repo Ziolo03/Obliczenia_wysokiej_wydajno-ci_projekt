@@ -86,7 +86,7 @@ void print_benchmark(const Graph& graph, Vertex source, Algorithm algorithm, Mod
     if (mode != Mode::Cpu)
     {
         block = options.launch.block;
-        grid = algorithm == Algorithm::DijkstraBoth ? 1 : cuda_effective_grid(graph.n, options.launch);
+        grid = algorithm == Algorithm::Dijkstra && mode == Mode::Gpu ? 1 : cuda_effective_grid(graph.n, options.launch);
     }
 
     std::cout << std::left << std::fixed << std::setprecision(4) << std::setw(22)

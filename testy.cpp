@@ -90,147 +90,87 @@ void self_test(bool require_cuda)
     }
     competing_edges.push_back({1, 2, 7});
     cases.push_back(make_graph(3, competing_edges, "competing-parallel-edges"));
-    // Ta sama implementacja GPU jest sprawdzana z dwiema konfiguracjami.
-    const std::vector<std::pair<Mode, Launch>> gpu_configurations = {
-        {Mode::Hybrid, {256, 0}}, {Mode::Gpu, {256, 0}}, {Mode::Gpu, {128, 2}}};
     size_t checks = 0;
-    for (auto& g : cases)
-    {
-        for (Vertex source : std::vector<Vertex>{0, g.n - 1})
+    const Algorithm algorithms[] = {Algorithm::Dijkstra, Algorithm::DijkstraInOut,
+                                    Algorithm::BellmanFord, Algorithm::Delta};
+    for (const auto& graph : cases)
+        for (Vertex source : std::vector<Vertex>{0, graph.n-1})
         {
-            auto expected = independent_floyd(g, source);
-            Options opt;
-            auto heap_reference = dijkstra_cpu_heap(g, source, opt);
-            verify(expected, heap_reference.distances, g.name);
-            verify(expected, dijkstra_cpu_scan(g, source, opt).distances, g.name);
+            const auto expected = independent_floyd(graph, source);
+            const auto heap = dijkstra_cpu_heap(graph, source, Options{});
+            verify(expected, heap.distances, graph.name);
+            verify(expected, dijkstra_cpu_scan(graph, source, Options{}).distances, graph.name);
             checks += 2;
-            for (Algorithm algorithm : {Algorithm::DijkstraMin, Algorithm::DijkstraRelax,
-                                        Algorithm::DijkstraBoth})
+            for (Algorithm algorithm : algorithms)
             {
-                for (int threads : {1, 4})
-                {
-                    opt.cpu_threads = threads;
-                    Result result = run_cpu(g, source, algorithm, opt);
-                    verify(expected, result.distances, g.name);
-                    require(result.cpu_threads_used == threads, "actual OpenMP team size");
-                    ++checks;
-                }
-            }
-            verify(expected, run_cpu(g, source, Algorithm::BellmanFord, opt).distances, g.name);
-            ++checks;
-            for (Dist delta : {1ULL, 4ULL, 7ULL, 64ULL, 10000000000ULL})
-            {
-                opt.delta = delta;
-                verify(expected, run_cpu(g, source, Algorithm::Delta, opt).distances, g.name);
+                Options options;
+                const auto cpu = run_cpu(graph, source, algorithm, options);
+                verify(expected, cpu.distances, graph.name+"/"+algorithm_name(algorithm)+"/cpu");
                 ++checks;
+                if (gpu)
+                    for (Mode mode : {Mode::Hybrid, Mode::Gpu})
+                        for (Launch launch : {Launch{32,0}, Launch{128,2}, Launch{256,0}})
+                        {
+                            options.launch = launch;
+                            const auto result = run_cuda(graph, source, algorithm, mode, options);
+                            verify(expected, result.distances,
+                                graph.name+"/"+algorithm_name(algorithm)+"/"+mode_name(mode));
+                            if (algorithm == Algorithm::Dijkstra)
+                                require(result.rounds == heap.rounds, "classic settled vertex count");
+                            if (algorithm == Algorithm::DijkstraInOut)
+                                require(result.rounds == cpu.rounds, "IN/OUT phase count in all modes");
+                            ++checks;
+                        }
+            }
+            for (Dist delta : {1ULL,4ULL,7ULL,10000000000ULL})
+            {
+                Options options;
+                options.delta = delta;
+                verify(expected, run_cpu(graph, source, Algorithm::Delta, options).distances, "delta CPU");
+                ++checks;
+                if (gpu)
+                    for (Mode mode : {Mode::Hybrid,Mode::Gpu})
+                    {
+                        verify(expected, run_cuda(graph, source, Algorithm::Delta, mode, options).distances, "delta CUDA");
+                        ++checks;
+                    }
             }
             if (gpu)
-            {
-                opt.delta = 4;
-                for (double share : {0.1, 0.2, 0.5, 0.9})
+                for (double share : {0.1,0.5,0.9})
                 {
-                    opt.cpu_share = share;
-                    auto result = run_cuda(g, source, Algorithm::DijkstraBoth, Mode::Hybrid, opt);
-                    verify(expected, result.distances, g.name + "/dijkstra-both-hybrid");
-                    require(result.rounds == heap_reference.rounds, "hybrid processed vertices");
-                    require(result.cpu_threads_used == opt.cpu_threads, "hybrid OpenMP team");
+                    Options options;
+                    options.cpu_share = share;
+                    verify(expected, run_cuda(graph, source, Algorithm::BellmanFord, Mode::Hybrid, options).distances, "BF share");
                     ++checks;
                 }
-                opt.cpu_share = 0.2;
-                for (Launch launch : {Launch{32, 0}, Launch{128, 2},
-                                      Launch{256, 0}, Launch{512, 4}})
-                {
-                    opt.launch = launch;
-                    auto result = run_cuda(g, source, Algorithm::DijkstraBoth, Mode::Gpu, opt);
-                    verify(expected, result.distances, g.name + "/dijkstra-both");
-                    require(result.rounds == heap_reference.rounds,
-                            "Dijkstra-both processed vertices, including disconnected graphs");
-                    ++checks;
-                }
-                for (Algorithm algorithm : {Algorithm::DijkstraMin, Algorithm::DijkstraRelax})
-                {
-                    for (const auto& [mode, launch] : gpu_configurations)
-                    {
-                        opt.launch = launch;
-                        auto result = run_cuda(g, source, algorithm, mode, opt);
-                        verify(expected, result.distances,
-                               g.name + "/" + algorithm_name(algorithm) + "/" + mode_name(mode));
-                        require(result.rounds == heap_reference.rounds,
-                                "Dijkstra processed vertices, including disconnected graphs");
-                        ++checks;
-                    }
-                }
-                for (const auto& [mode, launch] : gpu_configurations)
-                {
-                    opt.launch = launch;
-                    verify(expected,
-                           run_cuda(g, source, Algorithm::BellmanFord, mode, opt).distances,
-                           g.name);
-                    ++checks;
-                    for (Dist delta : {1ULL, 4ULL, 7ULL, 64ULL, 10000000000ULL})
-                    {
-                        opt.delta = delta;
-                        verify(expected, run_cuda(g, source, Algorithm::Delta, mode, opt).distances,
-                               g.name);
-                        ++checks;
-                    }
-                }
-            }
         }
-    }
-    // Check genuine cross-block reductions, grid-stride traversal and all launch candidates.
     if (gpu)
     {
-        auto g = random_graph(1100, 12, 77);
-        Options opt;
-        auto reference = run_cpu(g, 0, Algorithm::DijkstraMin, opt, true).distances;
-        for (Launch cfg : std::vector<Launch>{{128, 2}, {256, 0}, {512, 4}})
+        for (Vertex n : {1100U,15000U})
         {
-            opt.launch = cfg;
-            for (auto alg : {Algorithm::DijkstraMin, Algorithm::DijkstraRelax, Algorithm::DijkstraBoth,
-                             Algorithm::BellmanFord, Algorithm::Delta})
+            const auto graph = random_graph(n,12,77+n);
+            const auto expected = dijkstra_cpu_heap(graph,0,Options{}).distances;
+            Options options;
+            options.launch = {128,1};
+            for (Algorithm algorithm : algorithms)
             {
-                verify(reference, run_cuda(g, 0, alg, Mode::Gpu, opt).distances, "multi-block");
+                verify(expected,run_cuda(graph,0,algorithm,Mode::Gpu,options).distances,"multiblock/grid-stride");
                 ++checks;
             }
         }
-        auto strided = random_graph(15000, 12, 17321);
-        auto strided_reference = run_cpu(strided, 0, Algorithm::DijkstraMin, opt, true).distances;
-        opt.launch = {128, 1};
-        for (auto alg : {Algorithm::DijkstraMin, Algorithm::DijkstraBoth, Algorithm::BellmanFord, Algorithm::Delta})
-        {
-            verify(strided_reference, run_cuda(strided, 0, alg, Mode::Gpu, opt).distances,
-                   "capped grid-stride traversal");
-            ++checks;
-        }
-        auto tiny = make_graph(4, {{0, 1, 4}, {1, 2, 4}, {2, 3, 4}}, "stats");
-        opt.delta = 4;
-        opt.stats = true;
-        for (auto alg : {Algorithm::DijkstraMin, Algorithm::DijkstraRelax, Algorithm::DijkstraBoth,
-                         Algorithm::BellmanFord, Algorithm::Delta})
-        {
-            auto cpu = run_cpu(tiny, 0, alg, opt, alg == Algorithm::DijkstraBoth);
-            auto device = run_cuda(tiny, 0, alg, Mode::Gpu, opt);
-            require(cpu.relaxations == device.relaxations, "diagnostic relaxation count");
-            ++checks;
-        }
-    }
-    if (gpu)
-    {
-        auto duplicates = make_graph(5, {{0, 1, 9}, {0, 1, 2}, {1, 2, 3},
-                                         {2, 3, 4}, {3, 4, 1}, {0, 4, 25}}, "both-stats");
+        const auto graph = make_graph(5,{{0,1,9},{0,1,2},{1,2,3},{2,3,4},{3,4,1},{0,4,25}},"counters");
         Options options;
         options.stats = true;
-        auto reference = dijkstra_cpu_heap(duplicates, 0, options);
-        for (Mode mode : {Mode::Cpu, Mode::Hybrid, Mode::Gpu})
-        {
-            auto result = mode == Mode::Cpu
-                ? run_cpu(duplicates, 0, Algorithm::DijkstraBoth, options)
-                : run_cuda(duplicates, 0, Algorithm::DijkstraBoth, mode, options);
-            verify(reference.distances, result.distances, "both counters");
-            require(result.relaxations == reference.relaxations, "both candidate count");
-            ++checks;
-        }
+        const auto expected = dijkstra_cpu_heap(graph,0,options);
+        for (Algorithm algorithm : {Algorithm::Dijkstra, Algorithm::DijkstraInOut})
+            for (Mode mode : {Mode::Cpu,Mode::Hybrid,Mode::Gpu})
+            {
+                const auto result = mode == Mode::Cpu ? run_cpu(graph,0,algorithm,options)
+                    : run_cuda(graph,0,algorithm,mode,options);
+                verify(expected.distances,result.distances,"counters");
+                require(result.relaxations==expected.relaxations,"relaxed outgoing edge count");
+                ++checks;
+            }
     }
     require(tsplib_distance({0, 0}, {3, 4}, "EUC_2D") == 5, "EUC_2D");
     require(tsplib_distance({0, 0}, {1, 1}, "CEIL_2D") == 2, "CEIL_2D");
@@ -270,7 +210,7 @@ void self_test(bool require_cuda)
          sparse = load_graph(tmp.string(), "knn", 1);
     require(complete.m() == 12, "TSPLIB complete arc count");
     require(sparse.m() <= complete.m(), "sparse graph bound");
-    auto reached = run_cpu(sparse, 0, Algorithm::DijkstraMin, Options{}, true).distances;
+    auto reached = run_cpu(sparse, 0, Algorithm::Dijkstra, Options{}).distances;
     require(std::find(reached.begin(), reached.end(), INF) == reached.end(),
             "kNN+MST connectivity");
     {
