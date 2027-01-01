@@ -732,9 +732,9 @@ Result run_cuda(const Graph& graph, Vertex source, Algorithm algorithm, Mode mod
     result.distances.resize(graph.n);
     {
         // Dijkstra i hybrydowa Delta potrzebuja tylko CSR wychodzacego.
-        // Bellman-Ford pull potrzebuje CSR wchodzacego.
+        // Bellman-Ford pull potrzebuje tylko CSR wchodzacego, takze w trybie GPU.
         std::optional<DeviceGraph> device_graph;
-        const bool copy_outgoing = !(hybrid && algorithm == Algorithm::BellmanFord);
+        const bool copy_outgoing = algorithm != Algorithm::BellmanFord;
         const bool copy_incoming = algorithm != Algorithm::Dijkstra &&
                                    !(hybrid && algorithm == Algorithm::Delta);
         device_graph.emplace(graph, copy_outgoing, copy_incoming);
